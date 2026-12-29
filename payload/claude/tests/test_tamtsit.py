@@ -68,7 +68,7 @@ class Basics(unittest.IsolatedAsyncioTestCase):
         async with server() as s:
             self.assertTrue(s.init.instructions)
             self.assertIn("bash(", s.init.instructions)
-            self.assertLess(len(s.init.instructions), 3000)  # always in context: what the tool description says is not repeated
+            self.assertLess(len(s.init.instructions), 1300)  # always in context: what the tool description says is not repeated
             self.assertEqual({t.name for t in (await s.list_tools()).tools}, {"py_run"})
 
     async def test_expr_state_traceback_syntax(self):
@@ -127,10 +127,10 @@ class Activity(unittest.IsolatedAsyncioTestCase):
                          "for _ in range(4): r = await bash('head -c 20000 /dev/zero | tr \"\\\\0\" a')"):
                 await run(s, code)
         first, again, data, huge, shell = [json.loads(x)["base"] for x in log.read_text().splitlines()]
-        self.assertGreater(first, 9_000)
+        self.assertTrue(1_600 < first < 2_200, first)  # a real Read returns 3,800 characters on average, whatever the file
         for base in (again, data, huge):  # already in context; parsed by a program; refused by Read
             self.assertLess(base, 200)
-        self.assertTrue(5_000 < shell < 7_000, shell)  # the same output four times counts once
+        self.assertTrue(500 < shell < 900, shell)  # the same output four times counts once
 
     async def test_journal_records_real_actions_and_tokens(self):
         d = Path(tempfile.mkdtemp(prefix="uhx-act-"))
@@ -147,7 +147,7 @@ class Activity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a["count"], {"bash": 1, "read": 1, "write": 1, "delete": 1})
         sh = next(x for x in a["actions"] if x["k"] == "bash")
         self.assertEqual((sh["c"], sh["x"], sh["n"]), ("echo hi; exit 3", 3, 3))
-        self.assertTrue(a["ok"] and a["base"] > 10_000 > a["used"] > 0, a)
+        self.assertTrue(a["ok"] and a["base"] > 1_600 > a["used"] > 0, a)
         self.assertEqual((b["ok"], b["actions"], b["base"]), (False, [], b["used"]))
         self.assertEqual((c["title"], c["count"]["bash"]), ("%%bash", 1))
         self.assertEqual((a["cut"], d["cut"] > 30_000), (0, True))
@@ -186,6 +186,9 @@ class Resilience(unittest.IsolatedAsyncioTestCase):
             await run(s, "keep = 3")
             await asyncio.sleep(1.5)  # first snapshot
             r = await run(s, "raise SystemExit(1)")
+            self.assertIn("ExitBlocked: SystemExit(1)", r)  # a script's own exit fails its cell, the kernel stays
+            self.assertEqual(await run(s, "keep"), "3")
+            r = await run(s, "import os; os._exit(1)")
             self.assertIn("noyau terminé", r)
             r = await run(s, "keep")
             self.assertIn("3", r)
@@ -363,7 +366,7 @@ class Subprocesses(unittest.IsolatedAsyncioTestCase):
             r = await run(s, "r = await bash(\"python3 -c \\\"import sys;sys.stdout.write('a'+'é'*70000)\\\"\")\n(r.output.count('\\ufffd'), len(r.output))")
             self.assertEqual(r, "(0, 70001)")
             r = await run(s, "r = await bash(\"head -c 8000000 /dev/zero | tr '\\\\0' x; echo; echo FINAL-END\", timeout=30)\n('FINAL-END' in r.output, len(r.output) < 2_300_000, 'bytes dropped' in r.output)")
-            self.assertEqual(r, "(True, True, True)")
+            self.assertTrue(r.startswith("[bash incomplet]") and r.endswith("(True, True, True)"), r)
 
     async def test_many_parallel_commands(self):
         async with server() as s:
@@ -425,6 +428,89 @@ class Memory(unittest.IsolatedAsyncioTestCase):
             self.assertIn("[mémoire]", r)
             self.assertIn("redémarré", r)
             self.assertTrue((await run(s, "keep")).endswith("7"))
+
+
+class Accuracy(unittest.IsolatedAsyncioTestCase):
+    """Nothing lost, renumbered or cut without saying so."""
+
+    async def test_undecodable_text_does_not_lose_the_output(self):
+        async with server() as s:
+            r = await run(s, "import os; kept = 5; print('avant', os.fsdecode(b'caf\\xe9.txt'))")
+            self.assertEqual(r, "avant caf\\udce9.txt")
+            self.assertEqual(await run(s, "kept"), "5")
+
+    async def test_view_and_wait_number_lines_like_grep(self):
+        async with server() as s:
+            await run(s, r"open('v.txt', 'w', newline='').write('l1\x0cx\nl2\u2028y\r\nl3\n')")
+            self.assertEqual(await run(s, "view('v.txt')"), "1\tl1\x0cx\n2\tl2\u2028y\n3\tl3")
+            self.assertEqual(await run(s, r"""h = bash(r"printf '10%%\r100%%\nfin\n'"); (await wait(h)).split(']')[1]"""), "\n100%\nfin")
+
+    async def test_dropped_output_is_never_called_full(self):
+        async with server() as s:
+            r = await run(s, "print('x' * 3_000_000)")
+            self.assertNotIn("Full text", r)
+            self.assertIn("Partial text (1000001 chars lost)", r)
+            self.assertIn("Partial text", await run(s, "'y' * 2_000_000"))
+            r = await run(s, "r = await bash('yes 12345678 | head -c 5000000'); len(r.output)")
+            self.assertIn("[bash incomplet]", r)
+            self.assertNotIn("incomplet", await run(s, "r = await bash('yes 12345678 | head -c 1000000'); len(r.output)"))
+            self.assertIn("[bash incomplet]", await run(s, "h = bash('yes 12345678 | head -c 5000000'); await wait(h, tail=1)"))
+
+    async def test_user_names_survive_like_any_variable(self):
+        async with server() as s:
+            await run(s, "view = [1, 2]; state = 'FR'; keep = 1; _x = 2; mcp = 3; import signal, os")
+            await asyncio.sleep(7)
+            await run(s, "os.kill(os.getpid(), signal.SIGKILL)")
+            r = await run(s, "view, state, keep, callable(load), callable(bash)")
+            self.assertTrue(r.endswith("([1, 2], 'FR', 1, True, True)"), r)
+            self.assertIn("[non sauvegardées (nom réservé ou en _), à recréer: _x, mcp]", r)
+            r = await run(s, "delete('view', 'state'); reset(); callable(view), callable(state), callable(bash)")
+            self.assertEqual(r, "(True, True, True)")
+            self.assertEqual(await run(s, "delete('bash', 'edit'); callable(bash), callable(edit)"), "(True, True)")
+
+    async def test_only_reserved_names_are_reported_too(self):
+        async with server() as s:
+            await run(s, "_seul = 1")
+            await asyncio.sleep(1)
+            await run(s, "import os; os._exit(3)")
+            self.assertIn("à recréer: _seul]", await run(s, "1"))
+
+    async def test_stdout_comes_back_after_the_cell(self):
+        async with server() as s:
+            r = await run(s, "import io, sys; sys.stdout = io.StringIO(); print('ailleurs')")
+            self.assertIn("[stdout rétabli", r)
+            self.assertEqual(await run(s, "print('visible')"), "visible")
+            await run(s, "sys.stdout.close(); sys.stderr.close()")
+            self.assertEqual(await run(s, "print('encore')"), "encore")
+            self.assertEqual(await run(s, "import contextlib\nwith contextlib.redirect_stdout(io.StringIO()) as f: print('a')\nf.getvalue()"), "a\n")
+
+    async def test_unread_bash_failure_is_said(self):
+        async with server() as s:
+            r = await run(s, "r = await bash('cat /nope/x'); print('suite')")
+            self.assertEqual(r, "suite\n[bash: code 1, non lu] 'cat /nope/x'")
+            for quiet in ("r = await bash('exit 3'); print(r.exit_code)", "r = await bash('exit 3'); print(r.output)",
+                          "r = await bash('echo a | grep b')", "r = await bash('true')", "rs = await asyncio.gather(bash('exit 3')); rs"):
+                self.assertNotIn("non lu", await run(s, quiet), quiet)
+
+    async def test_bash_result_is_shown_as_text(self):
+        async with server() as s:
+            self.assertEqual(await run(s, "await bash('printf \"a\\\\tb\\\\nc\\\\n\"; exit 3')"), "a\tb\nc\n[exit 3]")
+            self.assertEqual(await run(s, "await bash('echo \\'\"x\"\\'')"), '"x"\n[exit 0]')
+            self.assertEqual(await run(s, "_.exit_code"), "0")
+            self.assertIn("BashResult(exit_code=0", await run(s, "[await bash('true')]"))
+
+    async def test_none_is_not_ok(self):
+        async with server() as s:
+            self.assertEqual(await run(s, "{}.get('x')"), "None")
+            for ok in ("x = 1", "print('', end='')\nx = 2", "import os", "def f(): pass", "%%bash\ntrue"):
+                self.assertEqual(await run(s, ok), "[ok]", ok)
+            self.assertEqual(await run(s, "print()"), "[ok]")
+
+    async def test_finished_commands_release_their_output(self):
+        async with server() as s:
+            n = await run(s, "import gc, sys\nfor _ in range(12): r = await bash('head -c 1000000 /dev/zero')\ndel r; await asyncio.sleep(.2)")
+            n = await run(s, "gc.collect(); sum(type(o).__name__ == 'BashHandle' for o in gc.get_objects())")
+            self.assertLessEqual(int(n), 3)
 
 
 class Printing(unittest.IsolatedAsyncioTestCase):
@@ -890,7 +976,7 @@ class Documents(unittest.IsolatedAsyncioTestCase):
 
     async def test_pptx_generate_and_read_back(self):
         async with server() as s:
-            self.assertEqual(await run(s, DOC_BUILD, timeout=60), "[ok]")
+            self.assertEqual(await run(s, DOC_BUILD, timeout=60), "None")  # what its last line returns
             r = await run(s, "d = pptx.Presentation(f'{W}/deck.pptx'); sh = d.slides[1].shapes\n"
                              "ch = [x.chart for x in sh if x.has_chart][0]; tb = [x.table for x in sh if x.has_table][0]\n"
                              "(len(d.slides), d.slides[0].shapes.title.text, list(ch.plots[0].series[0].values), tb.cell(1, 1).text)")

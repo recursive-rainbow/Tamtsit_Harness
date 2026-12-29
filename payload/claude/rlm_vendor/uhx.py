@@ -13,6 +13,7 @@ import io
 import os
 import json
 import pickle
+import re
 import shlex
 import stat
 import sys
@@ -78,7 +79,9 @@ def _fast_dump(value, file, _dill_dump=dill.dump) -> None:
 _dill_snapshot_state = _repl._snapshot_state
 
 
-def _snapshot_state(*args, **kwargs):
+def _snapshot_state(ns, *args, **kwargs):
+    # A helper is defined again at each start; a user variable that took its name is saved like any other.
+    args = ({k: v for k, v in ns.items() if v is not _HELPERS.get(k, _NOTHING)}, *args)
     original = dill.dump
     dill.dump = _fast_dump
     try:
@@ -88,19 +91,26 @@ def _snapshot_state(*args, **kwargs):
     finally:
         dill.dump = original
     if "error" not in result and os.path.basename(args[1]) == "state.snap":
-        _save_extra(Path(args[1]).with_name("state.extra.json"))
+        _save_extra(Path(args[1]).with_name("state.extra.json"), ns)
     return result
 
 
 _ENV_AT_START = dict(os.environ)
 
 
-def _save_extra(path: Path) -> None:
-    """What a snapshot does not hold: the cwd, and the names (never the values: secrets) of changed env variables."""
+def _never_saved(ns: dict) -> list[str]:
+    """User variables that rlm leaves out of every snapshot because of their name."""
+    return sorted(n for n, v in list(ns.items()) if isinstance(n, str) and n != "_" and not n.startswith(("__", "_uhx_"))
+                  and (n.startswith("_") or n in _repl._ALWAYS_SKIP) and v is not _RESERVED.get(n, _NOTHING))
+
+
+def _save_extra(path: Path, ns: dict) -> None:
+    """What a snapshot does not hold: the cwd, and the names (never the values: secrets) of changed env variables
+    and of the variables it leaves out."""
     try:
         env = sorted(k for k in {*os.environ, *_ENV_AT_START} if os.environ.get(k) != _ENV_AT_START.get(k))
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"cwd": os.getcwd(), "env": env}))
+        tmp.write_text(json.dumps({"cwd": os.getcwd(), "env": env, "unsaved": _never_saved(ns)}))
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except OSError:
@@ -217,11 +227,17 @@ def load(path: str | None = None) -> dict:
     return _repl._restore_state(_repl._user_ns, _paths(path)[0])
 
 
+def _restore_helpers() -> None:
+    for n, helper in _HELPERS.items():
+        _repl._user_ns.setdefault(n, helper)
+
+
 def delete(*names: str) -> str:
     """Delete variables by name and free memory."""
     gone = [n for n in names if n in _repl._user_ns]
     for n in gone:
         del _repl._user_ns[n]
+    _restore_helpers()
     gc.collect()
     return f"Deleted: {', '.join(gone) or 'nothing'}"
 
@@ -231,6 +247,7 @@ def reset() -> str:
     names = [r["name"] for r in _variables.describe(_repl._user_ns, _repl._ALWAYS_SKIP)]
     for n in names:
         _repl._user_ns.pop(n, None)
+    _restore_helpers()
     gc.collect()
     return f"Reset {len(names)} variables."
 
@@ -246,6 +263,14 @@ def last_output(n: int | None = None) -> str:
     if n not in kept:
         raise ValueError(f"output {n} is not kept; available: {', '.join(map(str, kept)) or 'none'}")
     return (folder / f"{n}.txt").read_text(encoding="utf-8")
+
+
+def _lines(text: str) -> list[str]:
+    """Lines as grep, wc and editors count them: str.splitlines also cuts at form feeds, U+2028 and the like."""
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
 
 
 async def wait(*handles, timeout: float = 110.0, tail: int = 20) -> str:
@@ -266,7 +291,7 @@ async def wait(*handles, timeout: float = 110.0, tail: int = 20) -> str:
             h._result_consumed = h._done.is_set()
     blocks = []
     for h in handles:
-        res, lines = h.poll(), h.output().splitlines()
+        res, lines = h.poll(), [line.rsplit("\r", 1)[-1] for line in _lines(h.output())]  # a progress bar: its last state
         state_ = f"code {res.exit_code}, {res.duration:.1f} s" if res else f"en cours, {time.monotonic() - h._started:.1f} s"
         if len(lines) > tail:
             state_ += f", {tail} dernières lignes sur {len(lines)}"
@@ -277,7 +302,7 @@ async def wait(*handles, timeout: float = 110.0, tail: int = 20) -> str:
 
 def view(path: str, start: int = 1, n: int = 80) -> str:
     """Lines start..start+n-1 of a text file, numbered like Read (`<n>\\t<line>`)."""
-    lines = Path(path).expanduser().read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = _lines(Path(path).expanduser().read_text(encoding="utf-8", errors="replace", newline=""))
     start = max(start, 1)
     end = min(len(lines), start - 1 + n)
     body = "\n".join(f"{i}\t{lines[i - 1]}" for i in range(start, end + 1))
@@ -363,9 +388,22 @@ PARTIAL_CAP = 3000
 _wait = _BashHandle._wait
 
 
+def _say_incomplete(self) -> None:
+    """Said once: a count or a parse of an output with a hole in it would be wrong."""
+    if self._buffer._dropped and not getattr(self, "_hole_said", False):
+        self._hole_said = True
+        print(f"[bash incomplet] {self.command[:200]!r}: {self._buffer._dropped} octets perdus au milieu de la sortie (2 Mo gardés). "
+              "Écris-la dans un fichier pour la traiter.")
+
+
 async def _wait_shown(self):
     try:
-        return await _wait(self)
+        result = await _wait(self)
+        if _in_cell(self):
+            _say_incomplete(self)
+            if result.__dict__["exit_code"]:  # not through the attribute, which marks it as read
+                _failed.append((self.command, result))
+        return result
     except asyncio.CancelledError:
         # Harness interrupt of a one-shot command (a cancel made by the cell itself stays silent). Printed before the
         # kill: gather() ends the cell as soon as its first command is dead.
@@ -377,6 +415,76 @@ async def _wait_shown(self):
 
 
 _BashHandle._wait = _wait_shown
+_output = _BashHandle.output
+
+
+def _output_checked(self) -> str:
+    _say_incomplete(self)
+    return _output(self)
+
+
+_BashHandle.output = _output_checked
+
+
+# ---- around each cell: exits, redirected stdout, failures nobody looked at ----
+_bash_module = sys.modules["rlm.bash"]
+_BashResult = _bash_module.BashResult
+_bash_module._ACTIVITY_HISTORY_CAP = 1  # finished commands kept with their output for a panel this host does not have
+_failed: list = []  # (command, result) of the commands that this cell awaited and that failed
+_shown = None  # the result that ends the cell: its output is printed, its repr is only the code
+_QUIET_1 = re.compile(r"\b(?:[ef]?grep|rg|pgrep|lsof|diff|cmp|test|which)\b|\[ ")  # code 1: nothing found, or different
+_result_repr = _BashResult.__repr__
+_stdout, _stderr = sys.stdout, sys.stderr
+
+
+def _in_cell(handle) -> bool:
+    """The cell itself waits for the command (not rlm's own watcher, which waits for all of them)."""
+    task = asyncio.current_task()
+    return task is not None and "_notify_background_completion" not in getattr(task.get_coro(), "__qualname__", "")
+
+
+def _result_getattribute(self, name):
+    if name in ("exit_code", "output"):
+        object.__getattribute__(self, "__dict__")["_read"] = True
+    return object.__getattribute__(self, name)
+
+
+def _repr_result(self) -> str:
+    return f"[exit {self.exit_code}]" if self is _shown else _result_repr(self)
+
+
+_BashResult.__getattribute__ = _result_getattribute
+_BashResult.__repr__ = _repr_result
+_repl._TaggedWriter.close = lambda self: None  # closed, it would silence every later cell
+_run_codes = _repl._run_codes
+
+
+async def _run_codes_checked(codes, ns):
+    global _shown
+    _failed.clear()
+    try:
+        value = await _run_codes(codes, ns)
+        for result in value if isinstance(value, (list, tuple)) else (value,):
+            if isinstance(result, _BashResult):
+                result.exit_code  # about to be shown
+        if isinstance(value, _BashResult):
+            _shown = value
+            print(value.output, end="" if value.output.endswith("\n") or not value.output else "\n")
+        return value
+    except SystemExit as exc:
+        raise ExitBlocked(f"SystemExit({'' if exc.code is None else repr(exc.code)}): the cell stops here, the REPL goes on") from exc
+    finally:
+        moved = [n for n, own in (("stdout", _stdout), ("stderr", _stderr)) if getattr(sys, n) is not own]
+        sys.stdout, sys.stderr = _stdout, _stderr
+        if moved:
+            print(f"[{' et '.join(moved)} rétabli: la cellule l'avait remplacé, ce qu'elle a écrit ailleurs n'est pas affiché]")
+        for command, result in _failed:
+            if not result.__dict__.get("_read") and not (result.__dict__["exit_code"] == 1 and _QUIET_1.search(command)):
+                print(f"[bash: code {result.__dict__['exit_code']}, non lu] {command[:200]!r}")
+        _failed.clear()
+
+
+_repl._run_codes = _run_codes_checked
 
 
 # ---- activity journal: what a cell really did (bash, files), read by the host after each cell ----
@@ -451,3 +559,9 @@ if _ACT:
 
     _BashHandle._finalize = _finalize_logged
     sys.addaudithook(_audit)
+
+
+# ---- names: the helpers of the namespace, and what the reserved names mean at start ----
+_NOTHING = object()
+_HELPERS = {"bash": _bash, **{n: globals()[n] for n in __all__ if n != "CmdResult"}}
+_RESERVED = {**{n: _repl._user_ns.get(n, _NOTHING) for n in _repl._ALWAYS_SKIP}, "bash": _bash, "asyncio": asyncio, "rlm": sys.modules["rlm"]}

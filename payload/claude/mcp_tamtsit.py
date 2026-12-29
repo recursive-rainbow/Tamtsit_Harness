@@ -62,27 +62,14 @@ MEMORY_POLL = 0.25
 
 # Always in context, next to py_run's description: only what that description does not say.
 INSTRUCTIONS = """\
-`py_run` is a persistent CPython REPL. Lines in French between square brackets (`[bash terminé] ...`, `[noyau redémarré]`, \
-`[restauré ...]`, `[non restaurées ...]`, `[perdu: ...]`, `[snapshot échoué ...]`, `[état précédent ...]`, `[mémoire] ...`, `[bash interrompu] ...`) come from the harness, not from the user.
-- `bash(command, timeout=600)` starts a new shell process and returns at once; after `timeout` seconds it gets SIGTERM then \
-SIGKILL (`None`: no limit). `await bash(cmd)` is a one-shot: cancelling the await, or the cell's timeout, kills the command and \
-shows its partial output. `h = bash(cmd)` used through `.pid`, `.running`, `.tail(n=50)`, `.output()`, `.poll()`, \
-`.kill(sig, grace=5.0)` before any await is a background command that survives; when it ends after its cell, the next call \
-says `[bash terminé]`.
-- An output over ~11,000 characters is cut to a 5,000 character preview; its notice gives the number n for `last_output(n)` \
-(the last 10 are kept): search or slice that text instead of printing it whole.
-- `edit()` fails unless `old` occurs exactly `count` times. Use `view`/`edit` instead of Read/Edit for files you handle in the REPL.
-- Run programs with `bash()`, not `subprocess` or `os.system`; write logic, loops and parsing in Python. `os.chdir()` and \
-`os.environ` changes apply to later `bash()` calls.
-- Variables survive restarts through snapshots, except values over 16 MiB and what cannot be serialized; what is lost is \
-named. After a context compaction call `state()`. `save()`/`load()` keep a manual snapshot.
-- Run an external project through its own environment (`uv run`, `.venv/bin/python`); do not install its dependencies into the kernel.
-- Long command: `h = bash(cmd, timeout=None)`, then `await wait(h, timeout=110, tail=20)` returns when it ends, or its progress at the timeout \
-(it goes on). To wait longer in one call: py_run `timeout=600` with `wait(h, 580)`. No sleep loops.
-- Documents: `pymupdf`, `pymupdf4llm` and `pptx` (python-pptx) import in the REPL. Read a document into variables \
-(`pymupdf4llm.to_markdown(doc, use_ocr=False)`) and print only its outline, counts and the passages you need. Check a deck's \
-layout with `deckcraft-cli render deck.pptx --all --scale 1 OUTDIR` (one PNG per slide; `deckcraft-cli convert deck.pptx \
-deck.pdf` for a PDF); a PDF page renders to PNG with pymupdf. `find_tables` misses tables without ruled borders: look at the page image."""
+Lines in French between square brackets (`[bash terminé] ...`) in a `py_run` output come from the harness, not from the user.
+- Over ~11,000 characters an output is cut to 5,000; `last_output(n)` keeps it: search or slice it there.
+- Long or background command: `h = bash(cmd, timeout=None)`, then `await wait(h, timeout=110, tail=20)`; it survives the cell \
+(`h.running`, `h.kill()`). No sleep loops.
+- After a restart, what could not be restored is named (over 16 MiB, not serializable, name in `_`). After a context compaction call `state()`.
+- Run programs with `bash()`, not `subprocess`; a project through its own environment (`uv run`, `.venv/bin/python`).
+- Documents: `pymupdf`, `pymupdf4llm.to_markdown(doc, use_ocr=False)` and `pptx` import here; print only the passages you need. \
+Check slides with `deckcraft-cli render deck.pptx --all --scale 1 OUTDIR`."""
 
 
 class Server(MCPServer):
@@ -107,8 +94,6 @@ import rlm as _uhx_rlm
 bash = _uhx_rlm.bash
 from uhx import run_cmd, spawn_cmd, cg, state, save, load, delete, reset, last_output, view, edit, wait
 """
-
-BOOTSTRAP_NAMES = {"bash", "run_cmd", "spawn_cmd", "cg", "state", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait"}
 
 BASH_MAGIC = re.compile(r"\A(?:[ \t]*\r?\n)*[ \t]*%%bash\b[^\r\n]*(?:\r?\n|\Z)")
 
@@ -163,13 +148,14 @@ def _drain_actions() -> list[dict]:
         return []
 
 
-# Low estimate of the same work with Read/Bash: chars/3.7 per token, ~30 tokens to write a tool call, each Bash output
-# capped at 30k chars. What would not have entered the context counts for 0: data files (a program parses them), files
-# over Read's size limit, and a file or output already counted in this session. Saved round trips count for 0 too.
-CHARS_PER_TOKEN = 3.7
-READ_CAP = 92_500  # chars of one call's reads (Read's 25k tokens)
+# Low estimate of the same work with Read/Bash, ~30 tokens to write a tool call. An output counts for at most what these
+# tools returned on average in the user's transcripts (audit of 2026-12-29): Claude filters there too. What would not
+# have entered the context counts for 0: data files (a program parses them), files over Read's size limit, and a file or
+# output already counted in this session. Saved round trips count for 0 too.
+CHARS_PER_TOKEN = 2.2  # measured on 315 real requests: 2.0 to 2.4 depending on the model
+READ_CAP = 3_800  # chars of one file
 READ_MAX_FILE = 256 * 1024
-BASH_CAP = 30_000
+BASH_CAP = 1_200
 NOT_READ = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".zip", ".gz", ".pptx", ".docx", ".xlsx", ".db",
             ".sqlite", ".snap", ".pkl", ".mp4", ".mov", ".mp3", ".ttf", ".otf", ".woff2",
             ".json", ".jsonl", ".csv", ".tsv", ".log", ".lock", ".svg", ".xml"}
@@ -192,7 +178,7 @@ def _estimate(actions: list[dict], code: str, text: str) -> tuple[int, int]:
     writes = {a["p"] for a in actions if a["k"] == "write"}
     if not any(a["k"] in ("read", "bash", "write") for a in actions):
         return round(used), round(used)  # pure computation: nothing to compare with
-    chars = min(sum(reads), READ_CAP) + sum(min(a["n"], BASH_CAP) + len(a["c"]) for a in shells)
+    chars = sum(sorted((min(n, READ_CAP) for n in reads), reverse=True)[:25]) + sum(min(a["n"], BASH_CAP) + len(a["c"]) for a in shells)
     calls = min(len(reads), 25) + len(shells) + len(writes)
     return round(used), round(chars / CHARS_PER_TOKEN + 30 * calls)
 
@@ -491,10 +477,8 @@ class Kernel:
             tail = "\n".join(self.stderr_tail)[-1500:]
             raise KernelError(f"kernel failed to start ({type(exc).__name__}). {tail}") from None
         note = "[noyau redémarré] " if crashed else ""
+        await self._internal(BOOTSTRAP)  # first: a restored variable may bear the name of a helper
         restored = await self._restore(crashed)
-        await self._internal(BOOTSTRAP)
-        if restored:
-            restored += await self._restore_extra()
         if crashed or restored:
             self.notes.append(note + (restored or "état précédent perdu (aucun snapshot récent)"))
         if crashed and self.unsaved and _mtime(SNAPSHOT) == self.snapshot_mtime:  # else the kernel saved a later one itself
@@ -509,7 +493,7 @@ class Kernel:
             return ""
         age = time.time() - SNAPSHOT.stat().st_mtime
         if age > RESTORE_MAX_AGE and not crashed:  # after a crash it is this very server's last state, however old
-            names = [n for n in _manifest().get("savedNames", []) if n not in BOOTSTRAP_NAMES]
+            names = _manifest().get("savedNames", [])
             if SESSION and names:
                 self.notes.append(f"[état précédent non restauré: snapshot vieux de {_age(age)} (limite {RESTORE_MAX_AGE // 3600} h), "
                                   f"{len(names)} variable(s) à recréer: {', '.join(names[:12])}{'…' if len(names) > 12 else ''}]")
@@ -517,25 +501,25 @@ class Kernel:
         ex = await self._request({"type": "restore", "path": str(SNAPSHOT)}, 60)
         if ex.status != "ok":
             return f"[restauration impossible: {ex.extra.get('reason', ex.status)}]"
-        # Helpers from BOOTSTRAP are pickled by reference and re-imported anyway: not user variables.
-        names = [n for n in ex.extra.get("restored") or [] if n not in BOOTSTRAP_NAMES]
+        names = ex.extra.get("restored") or []
         lost = {f["name"]: "restauration en échec" for f in ex.extra.get("failed") or []}
         for sk in _manifest().get("skipped", []):
             lost[sk["name"]] = "trop volumineuse" if "size cap" in sk["reason"] else sk["reason"].split(":")[0]
+        extra = await self._restore_extra()
         if not names and not lost:
-            return ""
+            return extra.lstrip()
         age = _age(time.time() - SNAPSHOT.stat().st_mtime)
         msg = f"[restauré {len(names)} variable(s) depuis le snapshot d'il y a {age}: {', '.join(names[:12])}{'…' if len(names) > 12 else ''}]"
         if lost:
             msg += (f"\n[non restaurées, à recréer: {', '.join(f'{n} ({why})' for n, why in list(lost.items())[:12])}"
                     f"{f' et {len(lost) - 12} autre(s)' if len(lost) > 12 else ''}]")
-        return msg
+        return msg + extra
 
     async def _restore_extra(self) -> str:
-        """Go back to the snapshot's cwd; name (never show) the environment variables that are gone."""
+        """Go back to the snapshot's cwd; name (never show) the environment variables and the variables that are gone."""
         try:
             extra = json.loads(SNAPSHOT_EXTRA.read_text())
-            cwd, env = extra["cwd"], extra["env"]
+            cwd, env, unsaved = extra["cwd"], extra["env"], extra.get("unsaved") or []
         except (OSError, ValueError, KeyError, TypeError):
             return ""
         msg = ""
@@ -545,6 +529,8 @@ class Kernel:
                 msg += f"\n[dossier courant rétabli: {cwd}]"
             except KernelError:
                 msg += f"\n[dossier courant non rétabli: {cwd}; maintenant {CWD}]"
+        if unsaved:
+            msg += f"\n[non sauvegardées (nom réservé ou en _), à recréer: {', '.join(unsaved[:12])}{'…' if len(unsaved) > 12 else ''}]"
         if env:
             msg += f"\n[variables d'environnement modifiées avant le redémarrage, à redéfinir: {', '.join(env[:12])}{'…' if len(env) > 12 else ''}]"
         return msg
@@ -832,11 +818,12 @@ def _store_output(text: str) -> int | None:
         return None
 
 
-def _bound_output(text: str) -> str:
+def _bound_output(text: str, lost: int | str = 0) -> str:
     if _fits(text):
         return text
     n = _store_output(text)
-    where = f"Full text: `last_output({n})` in the REPL" if n else "Full text could not be saved"
+    whole = f"Partial text ({lost} chars lost)" if lost else "Full text"
+    where = f"{whole}: `last_output({n})` in the REPL" if n else f"{whole} could not be saved"
 
     def cut(half: int) -> str:
         head, tail = text[:half], text[len(text) - half:]
@@ -890,7 +877,18 @@ def _unrepr(text: str) -> str:
     return text
 
 
-def _format(ex: Execution, flag: str, timeout: float) -> str:
+def _ends_with_expression(code: str) -> bool:
+    try:
+        body = ast.parse(code).body
+    except (SyntaxError, ValueError):
+        return False
+    return bool(body) and isinstance(body[-1], ast.Expr)
+
+
+RESULT_CUT = re.compile(r"\n\[\.\.\. result truncated at \d+ characters \.\.\.\]\Z")
+
+
+def _format(ex: Execution, flag: str, timeout: float, code: str) -> str:
     parts: list[str] = []
     parts.extend(KERNEL.notes)
     KERNEL.notes.clear()
@@ -930,25 +928,22 @@ def _format(ex: Execution, flag: str, timeout: float) -> str:
         parts.append(tb or f"{ex.error.get('ename')}: {ex.error.get('evalue')}")
     if not ex.memory and (notice := KERNEL.memory_notice()):
         parts.append(notice)
-    return "\n".join(parts) if parts else "[ok]"
+    text = "\n".join(parts) if parts else "[ok]" if ex.out.text() or ex.status != "ok" or not _ends_with_expression(code) else "None"
+    # a lone surrogate (a file name that is not UTF-8) cannot leave this process: shown escaped, as in "caf\\udce9"
+    return text.encode("utf-8", "backslashreplace").decode()
 
 
 @mcp.tool(structured_output=False)  # plain text: a JSON wrapper escapes every newline and quote
 async def py_run(code: str, ctx: Context, timeout: float = 130.0) -> str:
     """
-    Persistent CPython REPL with top-level `await`: the DEFAULT tool for work on this computer.
-    HARD RULE, in Claude Desktop chat as in Claude Code: any task on local files, code, data, documents or shell
-    that needs 2+ steps goes through py_run ONLY, without waiting for the user to name it. Do not use
-    Bash/Read/Grep/Glob, another filesystem/terminal tool or a cloud code sandbox for it (a sandbox cannot see the
-    user's files). Combine the steps into one call (multi-file reads/searches, loops, filtering, batched or parallel
-    shell commands, verified bulk edits, log/test triage). Exceptions: one trivial command, or what only another
-    tool can do (web, connectors).
-    In scope: `bash(cmd, timeout=600)` -> BashHandle (`await bash(cmd)` -> BashResult .exit_code .output .duration;
-    stdout+stderr merged), `await cg(query)` (CodeGraph), `state()`, `delete()`, `reset()`, `last_output(n)`,
-    `view(path, start, n)` (numbered lines), `edit(path, old, new, count=1)` (verified replacement).
-    Variables persist across calls and restarts: keep data in variables, print only summaries.
-    The last expression is returned (a str as plain text). A first line `%%bash` runs the cell as one shell command.
-    Calls run in order; `timeout` (default 130 s) interrupts the cell, state is kept.
+    Persistent CPython REPL with top-level `await`: the DEFAULT tool for work on this computer. HARD RULE: files, code, data,
+    documents and shell go through py_run ONLY, unasked, follow-up questions included; not through Bash/Read/Grep/Glob or a
+    cloud sandbox (it cannot see the user's files). Do all the steps in one call, keep data in variables for the next
+    questions, print only what you need. Exception: a task that is one trivial command.
+    `r = await bash(cmd, timeout=600)`: r.exit_code, r.output (stdout+stderr); in parallel with asyncio.gather.
+    `view(path, start, n)`: numbered lines. `edit(path, old, new, count=1)`: fails unless `old` occurs `count` times.
+    `await cg(question)`: CodeGraph. `state()`, `delete(*names)`, `reset()`: variables, kept across calls and restarts.
+    The last expression is shown. First line `%%bash`: the cell is a shell command. `timeout` stops the cell, state is kept.
     """
     timeout = min(max(float(timeout), 0.1), MAX_TIMEOUT)
     if not isinstance(code, str) or not code.strip():
@@ -963,8 +958,8 @@ async def py_run(code: str, ctx: Context, timeout: float = 130.0) -> str:
         ex, flag = await KERNEL.run(code, timeout)
     except KernelError as exc:
         return f"[error] {exc}"
-    full = _format(ex, flag, timeout)
-    text = _bound_output(full)
+    full = _format(ex, flag, timeout, code)
+    text = _bound_output(full, ex.out.dropped + ex.err.dropped or ("some" if RESULT_CUT.search(ex.result or "") else 0))
     _log_activity(ex, flag, source, text, started, _client_name(ctx), max(0, len(full) - len(text)))
     if flag != "killed":
         KERNEL.schedule_snapshot()

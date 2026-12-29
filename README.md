@@ -106,7 +106,7 @@ Mesures sur un Mac Apple Silicon avec 8 Go de mémoire :
 | 40 commandes en parallèle | environ 200 ms |
 | Snapshot de 142 Mo | environ 1 s |
 
-L'économie de tokens dépend de l'usage. Sur un journal réel de 242 appels, elle est **estimée** à 73 % par rapport aux outils habituels. C'est un modèle prudent, pas une mesure directe ; `tests/bench_tokens.py` permet de le refaire sur vos fichiers.
+L'économie de tokens dépend de l'usage. Mesurée avec Claude Sonnet sur des tâches à réponse vérifiable (`tests/bench_ab.py`), elle est d'environ 15 à 19 % sur une session de 10 questions enchaînées, et à peu près nulle sur une tâche courte isolée (de -4 % à +13 % de coût). `tests/bench_tamtsit.py` mesure l'exactitude et l'endurance.
 
 ## Installation
 
