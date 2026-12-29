@@ -1,8 +1,146 @@
-# Tamtsit_Harness
-Un REPL Python persistant pour Claude, sous forme de serveur MCP. Un seul outil, py_run, regroupe plusieurs étapes en un appel et garde les données dans des variables plutôt que dans le contexte. Survit aux redémarrages, surveille sa mémoire, pour macOS.
+Tamtsit
+Un environnement Python persistant pour Claude, sous forme de serveur MCP.
 
-Tamtsit (« essence » en hébreu) donne à Claude Code et Claude Desktop un environnement Python qui reste ouvert entre les appels. Claude y lit des fichiers, lance des commandes shell en parallèle et analyse des données, puis n'affiche que le résultat utile.
+Tamtsit (« essence » en hébreu) donne à Claude Code et à Claude Desktop un seul outil, py_run : un REPL Python qui reste ouvert d'un appel à l'autre. Claude y lit des fichiers, lance des commandes et analyse des données en une seule étape, puis n'affiche que l'essentiel.
 
-- Moins de tokens : les données restent dans des variables, et les longues sorties sont résumées mais récupérables.
-- État durable : les variables sont sauvegardées automatiquement, et ce qui n'a pas pu être restauré est signalé.
-- Robuste : délais, annulations, processus orphelins et excès de mémoire sont gérés, avec 71 tests de bout en bout.
+macOS uniquement · Python 3.14 · Claude Code et Claude Desktop
+
+Pourquoi
+Avec les outils habituels, chaque lecture ou commande est un aller-retour, et tout ce qu'elle renvoie entre dans le contexte de Claude. Avec py_run, les étapes sont regroupées et les données restent dans des variables.
+
+Avec py_run
+1 cellule Python :lire, chercher, tester, filtrer
+1 aller-retourseul le résumé dans lecontexte
+Outils habituels
+Lire le fichier 1
+Lire le fichier 2
+Lancer grep
+Lancer les tests
+4 allers-retourstoutes les sorties dans lecontexte
+Exemple d'une cellule écrite par Claude :
+
+from pathlib import Path
+
+sources = {p: p.read_text() for p in Path("src").rglob("*.py")}      # reste en mémoire
+todo = [p for p, texte in sources.items() if "TODO" in texte]
+tests, lint = await asyncio.gather(bash("pytest -q"), bash("ruff check ."))
+
+print(len(sources), "fichiers,", len(todo), "avec TODO")
+print(tests.output[-300:], lint.exit_code)
+À l'appel suivant, sources et tests sont toujours là.
+
+Fonctionnement
+MCP (stdio)
+JSON, une ligne parmessage
+snapshots automatiques
+restauration
+délais, mémoire,redémarrage
+Claude Code ou ClaudeDesktop
+Serveurmcp_tamtsit.py
+Noyau Pythonrlm + uhx.py
+Commandes shellbash()
+Variables
+~/.claude/state
+Le serveur parle à Claude, met les sorties en forme et surveille le noyau.
+Le noyau exécute le code dans un processus séparé. S'il plante ou se bloque, le serveur le relance et restaure les variables.
+Chaque session Claude Code a son propre noyau : les variables ne se mélangent pas.
+Vie d'un appel
+oui
+non
+le noyau ne répond pas
+oui
+non
+py_run(code)
+Exécution dans le noyau
+Terminé à tempset sous la limite mémoire ?
+La sortie tientdans le budget ?
+Interruptionvariables gardées
+Redémarragedepuis le dernier snapshot
+Sortie complète
+Aperçu de 5 000caractères+ last_output(n) pour lereste
+Fonctions disponibles dans le REPL
+Fonction	Rôle
+await bash(cmd)	Lance une commande et renvoie .exit_code, .output, .duration
+h = bash(cmd)	Commande en arrière-plan : h.running, h.tail(), h.kill()…
+await wait(h)	Attend une commande longue et renvoie son état et ses dernières lignes
+view(chemin, début, n)	Affiche des lignes numérotées
+edit(chemin, ancien, nouveau)	Remplacement exact, refusé si le texte n'est pas trouvé le nombre de fois prévu
+last_output(n)	Texte complet d'une sortie abrégée (les 10 dernières)
+state(), delete(), reset()	Liste, supprime ou vide les variables
+save(), load()	Snapshot manuel
+await cg(question)	Recherche dans le code, si CodeGraph est installé
+Le await fonctionne directement dans une cellule. Une première ligne %%bash exécute toute la cellule comme un script shell. pymupdf, pymupdf4llm et python-pptx sont installés pour lire et créer des PDF et des PPTX.
+
+Fiabilité
+Rien n'est perdu en silence. Après un redémarrage, Claude voit ce qui est restauré, ce qui ne l'est pas et quels appels refaire.
+Interruptions propres. Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
+Mémoire surveillée. Avertissement à 1,5 Go, interruption de la cellule à 3 Go.
+Pas de processus oubliés. Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
+71 tests de bout en bout, exécutés à travers le vrai protocole MCP.
+Performances
+Mesures sur un Mac Apple Silicon avec 8 Go de mémoire :
+
+Opération	Durée
+Démarrage du noyau	environ 110 ms
+Cellule vide	environ 1 ms
+await bash("true")	environ 10 ms
+40 commandes en parallèle	environ 200 ms
+Snapshot de 142 Mo	environ 1 s
+L'économie de tokens dépend de l'usage. Sur un journal réel de 242 appels, elle est estimée à 73 % par rapport aux outils habituels. C'est un modèle prudent, pas une mesure directe ; tests/bench_tokens.py permet de le refaire sur vos fichiers.
+
+Installation
+Prérequis
+macOS et Homebrew
+Claude Code et/ou Claude Desktop
+Facultatif : CodeGraph pour cg(), deckcraft-cli pour prévisualiser des présentations
+install.sh installe lui-même Python 3.14 et uv s'ils manquent.
+
+Étapes
+Quitter Claude.
+
+Lancer l'installation depuis le dossier du dépôt :
+
+./install.sh
+Rouvrir Claude et vérifier que tamtsit apparaît dans /mcp (Claude Code) ou dans Réglages > Développeur (Claude Desktop).
+
+Le script demande confirmation avant chaque modification de la configuration de Claude et sauvegarde les fichiers modifiés. Options : --yes (sans questions), --no-tests (sans la suite de tests, environ 3 min).
+
+Réglages
+Variables d'environnement du serveur :
+
+Variable	Défaut	Effet
+REPL_MEMORY_WARN_MB	1536	Seuil d'avertissement mémoire (0 : jamais)
+REPL_MEMORY_LIMIT_MB	3072	Seuil d'interruption (0 : aucune limite)
+REPL_SNAPSHOT_TIMEOUT	30	Durée maximale d'un snapshot, en secondes
+REPL_INTERRUPT_GRACE	5	Délai avant de redémarrer un noyau qui ne répond pas
+REPL_NO_RESTORE	non définie	Si définie, ne restaure pas les variables au démarrage
+CTX_REPLACE_TRIGGER_BYTES	4096 (12000 avec l'installeur)	Taille maximale d'une sortie complète, moins 300 octets de marge
+Un appel dure 130 secondes par défaut ; Claude peut demander jusqu'à 30 minutes.
+
+Sécurité
+Ce n'est pas un bac à sable. py_run exécute du code avec vos droits : il peut lire, modifier et supprimer vos fichiers, et accéder au réseau.
+
+L'installeur propose d'autoriser py_run dans Claude Code sans demande de confirmation. Refusez cette étape si vous voulez valider chaque appel.
+Les variables et les sorties sont enregistrées dans ~/.claude/state, lisibles par votre seul compte mais non chiffrées. Elles peuvent contenir ce que Claude a lu, secrets compris.
+Un journal local y note aussi les commandes lancées et les fichiers ouverts. Tamtsit n'envoie rien ailleurs, mais ce que py_run affiche est transmis à Claude.
+Limites
+Les cellules s'exécutent l'une après l'autre dans une session.
+Les snapshots ignorent les valeurs de plus de 16 Mio et ce qui ne peut pas être sérialisé (connexions, générateurs…).
+Un état de plus de 12 heures n'est plus restauré à la reprise d'une session.
+La mémoire des commandes lancées avec bash() n'est pas surveillée.
+Organisation du dépôt
+install.sh                     installation
+payload/
+├── merge_config.py            ajout à la configuration de Claude
+├── CLAUDE-py_run.md           consignes ajoutées à CLAUDE.md
+└── claude/
+    ├── mcp_tamtsit.py         serveur MCP
+    ├── rlm_vendor/
+    │   ├── rlm/               noyau (projet tiers)
+    │   ├── uhx.py             fonctions et adaptations de Tamtsit
+    │   └── LICENSE            licence du noyau
+    ├── hooks/                 rappel d'utiliser py_run
+    └── tests/                 tests et banc d'essai
+Lancer les tests après installation :
+
+cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest test_tamtsit
