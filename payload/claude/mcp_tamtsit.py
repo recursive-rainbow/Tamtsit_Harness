@@ -505,7 +505,11 @@ class Kernel:
         lost = {f["name"]: "restauration en échec" for f in ex.extra.get("failed") or []}
         for sk in _manifest().get("skipped", []):
             lost[sk["name"]] = "trop volumineuse" if "size cap" in sk["reason"] else sk["reason"].split(":")[0]
-        extra = await self._restore_extra()
+        extra = ""
+        for key, said in (("copies", "objets partagés revenus en copies, liens à refaire"), ("unsearched", "liens non vérifiés (plus de 200000 objets)")):
+            if linked := ex.extra.get(key):
+                extra += f"\n[{said}: {', '.join(linked[:12])}{'…' if len(linked) > 12 else ''}]"
+        extra += await self._restore_extra()
         if not names and not lost:
             return extra.lstrip()
         age = _age(time.time() - SNAPSHOT.stat().st_mtime)

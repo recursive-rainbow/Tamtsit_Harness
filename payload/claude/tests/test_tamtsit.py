@@ -513,6 +513,133 @@ class Accuracy(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(int(n), 3)
 
 
+GRAPHS = """
+import random, collections, functools
+class K:
+    def __init__(s): s.a=None; s.b=[]
+class Sl:
+    __slots__=('q',)
+class D(dict): pass
+def make(seed):
+    r=random.Random(seed); pool=[]
+    def pick(): return r.choice(pool) if pool and r.random()<.75 else r.choice([r.randint(0,9),'s%d'%r.randint(0,5),None,2.5,b'x'])
+    for _ in range(r.randint(5,40)):
+        k=r.randrange(9)
+        if k<2: o=[pick() for _ in range(r.randint(0,4))]
+        elif k<4: o={j:pick() for j in range(r.randint(0,4))}
+        elif k==4: o=K(); o.a=pick(); o.b.append(pick())
+        elif k==5: o=(pick(),pick())
+        elif k==6: o=Sl(); o.q=pick()
+        elif k==7: o=D(z=pick())
+        else: o=collections.deque([pick()],maxlen=5)
+        pool.append(o)
+    for o in pool:
+        if r.random()<.25:
+            if type(o) is list: o.append(r.choice(pool))
+            elif type(o) is K: o.a=r.choice(pool)
+    return {f'v{i}':r.choice(pool) for i in range(r.randint(2,12))}
+def sig(names):
+    seen={}; out=[]
+    def w(o):
+        if o is None or type(o) in (int,str,float,bytes): return repr(o)
+        im=type(o) is tuple
+        if id(o) in seen and not im: return '#%d'%seen[id(o)]
+        if not im: seen[id(o)]=len(seen)
+        t=type(o); n=t.__name__ + ('' if t.__module__!='__main__' else ('' if t is globals().get(t.__name__) else '!classe'))
+        if t in (list,tuple,collections.deque): c=[w(x) for x in o]
+        elif isinstance(o,dict): c=[(k,w(v)) for k,v in o.items()]
+        elif n.startswith('Sl'): c=w(o.q)
+        else: c=(w(o.a),w(o.b))
+        return (n,c)
+    return repr([(n,w(globals()[n])) for n in names])
+"""
+
+
+class Links(unittest.IsolatedAsyncioTestCase):
+    """Objects shared by several variables stay shared after a restart; a link that is lost is said."""
+    KILL = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+
+    async def test_shared_objects_stay_shared(self):
+        async with server() as s:
+            await run(s, """import dataclasses, collections
+a = [1]; b = a; d = {'k': a}; t = (a, 5)
+@dataclasses.dataclass
+class P:
+    x: int = 1
+class Base: pass
+class Node(Base):
+    def __init__(self, up=None):
+        super().__init__(); self.up = up; self.kids = []; up and up.kids.append(self)
+    def make(self): return P(3)
+ps = [P(1), P(2)]; p0 = ps[0]; n1 = Node(); n2 = Node(n1)
+def f(x, cache=d): return cache
+dq = collections.deque(maxlen=3); dq2 = dq; gen = (i for i in range(3)); mix = {'g': gen, 'a': a}""")
+            await asyncio.sleep(1.5)
+            await run(s, self.KILL)
+            r = await run(s, "b.append(2)\n[d['k'] == [1, 2], t[0] is a, p0 is ps[0], type(p0) is P, n2.up is n1 and n1.kids[0] is n2, isinstance(n2, Base),"
+                             " type(n2.make()) is P, f(0) is d, dq is dq2]")
+            self.assertTrue(r.endswith(str([True] * 9)), r)
+            self.assertNotIn("copies", r)
+
+    async def test_objects_held_by_a_class_stay_shared(self):
+        async with server() as s:
+            await run(s, """registry = {}; seen = []
+class A:
+    def __init__(self, reg=registry): reg[id(self)] = 1
+class B:
+    log = seen
+class C:
+    def __call__(self, *, reg=registry): return reg
+class E(A): pass
+objs = [A(), B(), C(), E()]""")
+            await asyncio.sleep(1.5)
+            await run(s, self.KILL)
+            r = await run(s, "[type(objs[0]) is A, A.__init__.__defaults__[0] is registry, B.log is seen, objs[2]() is registry, issubclass(E, A), type(objs[3]) is E]")
+            self.assertTrue(r.endswith(str([True] * 6)), r)
+
+    async def test_random_graphs_come_back_identical(self):
+        async with server() as s:
+            snap = s.cwd + "/g.snap"
+            for seed in range(25):
+                await run(s, GRAPHS)
+                await run(s, f"G = make({seed}); globals().update(G); names = sorted(G); before = sig(names); del G\nsave({snap!r})")
+                await run(s, self.KILL)
+                self.assertTrue((await run(s, f"R = load({snap!r}); sig(names) == before")).endswith("True"), seed)
+
+    async def test_lost_links_are_said_and_values_kept(self):
+        async with server() as s:
+            await run(s, "import os; a = [1]; b = a; other = 5")
+            await asyncio.sleep(1.5)
+            shared = Path(await run(s, "os.environ['UHX_STATE_DIR']")) / "state.snap.shared"
+            for damage in (lambda: os.truncate(shared, 60), shared.unlink):
+                damage()
+                await run(s, self.KILL)
+                r = await run(s, "a, b, other, a is b")
+                self.assertTrue(r.endswith("([1], [1], 5, False)"), r)
+                self.assertIn("[objets partagés revenus en copies, liens à refaire: a, b]", r)
+                await run(s, "b = a")
+                await asyncio.sleep(7)
+
+    async def test_a_variable_too_large_to_search_is_said(self):
+        async with server() as s:
+            await run(s, "rows = [[i] for i in range(250_000)]; r0 = rows[0]; alias = rows")
+            await asyncio.sleep(2)
+            await run(s, self.KILL)
+            r = await run(s, "alias is rows, r0 is rows[0]")
+            self.assertTrue(r.endswith("(True, False)"), r)  # the variables themselves are linked, not what they hold
+            self.assertIn("[liens non vérifiés (plus de 200000 objets): alias, rows]", r)
+
+    async def test_no_link_no_file_no_notice(self):
+        async with server() as s:
+            await run(s, "import os; a = [1]; b = [1]; c = 'texte'; e = c")
+            await asyncio.sleep(1.5)
+            self.assertEqual(await run(s, "os.path.exists(os.environ['UHX_STATE_DIR'] + '/state.snap.shared')"), "False")
+            await run(s, self.KILL)
+            r = await run(s, "a, b, c, e")
+            self.assertNotIn("copies", r)
+            self.assertNotIn("liens", r)
+
+
 class Printing(unittest.IsolatedAsyncioTestCase):
     async def test_many_small_prints_are_fast_and_complete(self):
         async with server() as s:

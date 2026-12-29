@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import dataclasses
 import gc
 import io
 import os
@@ -58,38 +59,229 @@ class _FastPickler(pickle.Pickler):
 
     def reducer_override(self, obj):
         owner = obj if isinstance(obj, (type, types.FunctionType)) else type(obj)
-        if getattr(owner, "__module__", None) in (None, "__main__"):
+        if getattr(owner, "__module__", None) not in (None, "__main__"):
+            return NotImplemented
+        if owner not in _class_blobs:
+            _class_blobs[owner] = dill.dumps(owner) if isinstance(owner, type) and _plain_class(owner) else None
+        if _class_blobs[owner] is None:
             raise _NeedsDill
-        return NotImplemented
+        # A class made in a cell: by value once, then its instances at C speed.
+        return (_load_class, (_class_blobs[owner],)) if obj is owner else NotImplemented
+
+
+_class_blobs: dict = {}  # while a snapshot runs: class -> its pickle, None if only dill can save its instances
+_INERT = (str, int, float, bool, bytes, type(None), types.MemberDescriptorType, types.GetSetDescriptorType)
+_GENERATED = {"__annotations__", "__annotations_cache__", "__annotate_func__", "__annotate__", "__slotnames__", "__dataclass_params__"}
+
+
+def _plain_class(cls) -> bool:
+    """Whether a copy of the class made on its own loses nothing: no cell class or mutable object behind it."""
+    def alone(x) -> bool:
+        if isinstance(x, tuple):
+            return all(map(alone, x))
+        if isinstance(x, types.FunctionType):  # its globals are found in the namespace; its defaults and closure are its own
+            held = [*(x.__defaults__ or ()), *(x.__kwdefaults__ or {}).values()]
+            for cell in x.__closure__ or ():
+                try:
+                    held.append(cell.cell_contents)
+                except ValueError:
+                    pass
+            return all(map(alone, held))
+        if isinstance(x, property):
+            return alone((x.fget, x.fset, x.fdel))
+        if isinstance(x, (staticmethod, classmethod)):
+            return alone(x.__func__)
+        if isinstance(x, dataclasses.Field):
+            return alone((x.default, x.default_factory)) and (not isinstance(x.type, type) or alone(x.type))
+        return x is cls or isinstance(x, _INERT) or type(x).__module__ == "dataclasses" or isinstance(x, type) and x.__module__ != "__main__"
+
+    if type(cls) is not type or any(b.__module__ == "__main__" for b in cls.__mro__[1:]):
+        return False
+    return all(name in _GENERATED or alone(tuple(value.values()) if name == "__dataclass_fields__" else value)
+               for name, value in vars(cls).items())
+
+
+def _load_class(blob: bytes) -> type:
+    return dill.loads(blob)
 
 
 def _fast_dump(value, file, _dill_dump=dill.dump) -> None:
     """dill.dump for snapshots, 10 to 40x faster on lists and dicts; dill.load reads both formats."""
     buffer = io.BytesIO()
     try:
-        _FastPickler(_repl._CappedWriter(buffer, file._limit), protocol=5).dump(value)
+        pickler = _FastPickler(_repl._CappedWriter(buffer, file._limit), protocol=5)
+        pickler.dump(value)
     except _repl._SnapshotSizeLimitExceeded:
         raise
     except Exception:
-        _dill_dump(value, file)
+        pickler = dill.Pickler(file, dill.settings["protocol"])
+        pickler.dump(value)
+        objects = len(pickler.memo)
     else:
         file.write(buffer.getbuffer())
+        objects = buffer.getvalue().count(pickle.MEMOIZE) if _parts is not None and type(value) not in _BY_VALUE else 0
+    if _parts is not None:
+        _parts.append((value, _identities(value, pickler, objects), objects > _SHARE_MAX))
 
 
+# ---- objects that several variables share: rlm saves each variable alone, which would come back as copies ----
+_SHARE_MAX = 200_000  # objects of a variable searched in full (each costs ~150 bytes and 0.3 µs meanwhile)
+_GROUPS_MAX = 64 << 20  # bytes of all the groups of a snapshot, written on top of the variables themselves
+_BY_VALUE = frozenset({str, bytes, int, float, complex, bool, type(None), tuple, frozenset, range, types.BuiltinFunctionType, types.ModuleType,
+             types.CodeType, types.FunctionType, types.CellType})
+_links_failed: list = []
+_parts: list | None = None  # while a snapshot runs: (value, {id: object} it holds, whether it was too large to search)
+
+
+def _identities(value, pickler, objects) -> dict:
+    """The objects of `value` whose identity can be observed. A function finds its globals in the namespace: not searched."""
+    if isinstance(value, types.FunctionType) and not value.__closure__ and not value.__defaults__ and not value.__kwdefaults__:
+        return {}
+    if type(value) in (str, bytes, int, float, bool, type(None)):
+        return {}
+    if objects > _SHARE_MAX:
+        return {id(value): value}
+    memo = pickler.memo if isinstance(pickler.memo, dict) else pickler.memo.copy()
+    # the objects are kept alive until the end: a freed one could give its id to another
+    found = {key: obj for key, (_, obj) in memo.items() if type(obj) not in _BY_VALUE}
+    for key in [k for k, obj in found.items() if isinstance(obj, type) and obj.__module__ != "__main__"]:
+        del found[key]
+    if type(value) not in _BY_VALUE:
+        found[id(value)] = value
+    return found
+
+
+def _groups(names: dict[int, list[str]]) -> list[list[tuple[str, object]]]:
+    """Variables linked by at least one object they share."""
+    root = list(range(len(_parts)))
+
+    def find(i):
+        while root[i] != i:
+            root[i] = root[root[i]]
+            i = root[i]
+        return i
+
+    owner: dict[int, int] = {}
+    for i, (_, ids, _) in enumerate(_parts):
+        for key in owner.keys() & ids.keys():
+            root[find(i)] = find(owner[key])
+        owner.update(dict.fromkeys(ids, i))
+    members: dict[int, dict[str, object]] = {}
+    for i, (value, ids, _) in enumerate(_parts):
+        if ids:
+            members.setdefault(find(i), {}).update({n: value for n in names.get(id(value), ())})
+    return [list(m.items()) for m in members.values() if len(m) > 1]
+
+
+def _save_groups(path: Path, manifest: Path, ns: dict, saved: list[str]) -> None:
+    """Write each group in one pickle, next to the snapshot it completes. The manifest keeps the names, to say at the
+    next restart which links are lost."""
+    global _parts
+    names: dict[int, list[str]] = {}
+    for n in saved:
+        names.setdefault(id(ns[n]), []).append(n)
+    blobs, left = [], _GROUPS_MAX
+    groups = _groups(names)
+    unsearched = sorted({n for value, _, big in _parts if big for n in names.get(id(value), ())})
+    if len(saved) == len(unsearched) == 1 or not any(ids for _, ids, big in _parts if not big) and len({id(ns[n]) for n in unsearched}) < 2:
+        unsearched = []  # nothing else could share its objects
+    _parts = None  # from here on, dumps are of groups
+    for group in groups:
+        buffer = io.BytesIO()
+        try:
+            _fast_dump(dict(group), _repl._CappedWriter(buffer, left))
+        except Exception:
+            continue  # its variables come back as copies, and the restore says so
+        blobs.append(buffer.getvalue())
+        left -= len(blobs[-1])
+    described = json.loads(manifest.read_text())
+    if blobs:
+        _write_private(path, pickle.dumps({"stamp": described["timestamp"], "groups": blobs}))
+    else:
+        path.unlink(missing_ok=True)
+    if groups or unsearched:
+        described["links"] = {"names": sorted(n for g in groups for n, _ in g), "unsearched": unsearched}
+        _write_private(manifest, json.dumps(described).encode())
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def _restore_groups(path: Path, manifest: Path, ns: dict, restored: list[str]) -> dict[str, list[str]]:
+    """Replace the copies by the objects saved together. Any doubt leaves the copies in place; returns what to say of it."""
+    linked: set[str] = set()
+    try:
+        described = json.loads(manifest.read_text())
+        links = described.get("links") or {"names": [], "unsearched": []}
+    except (OSError, ValueError):
+        return {}
+    try:
+        data = pickle.loads(path.read_bytes()) if links["names"] else {"stamp": None}
+        blobs = data["groups"] if data["stamp"] == described["timestamp"] else []  # else of another snapshot
+    except Exception:
+        blobs = []
+    unhook = _repl._hook_restore_unpickling(dill, ns, [])
+    try:
+        for blob in blobs:
+            try:
+                group, memo = dill.loads(blob), {}
+                group = {n: _repl._revive_with_live_globals(v, ns, None, memo) for n, v in group.items()}
+            except Exception:
+                continue
+            if group.keys() <= set(restored):
+                ns.update(group)
+                linked.update(group)
+    finally:
+        unhook()
+    said = {"copies": [n for n in links["names"] if n in restored and n not in linked],
+            "unsearched": [n for n in links["unsearched"] if n in restored]}
+    return {k: v for k, v in said.items() if v}
+
+
+_dill_restore_state = _repl._restore_state
+
+
+def _restore_state(ns, path, *args, **kwargs):
+    result = _dill_restore_state(ns, path, *args, **kwargs)
+    if result.get("restored"):
+        path = Path(path)
+        manifest = path.with_name("state.manifest.json") if path.name == "state.snap" else Path(f"{path}.manifest.json")
+        result.update(_restore_groups(path.with_name(path.name + ".shared"), manifest, ns, result["restored"]))
+    return result
+
+
+_repl._restore_state = _restore_state
 _dill_snapshot_state = _repl._snapshot_state
 
 
 def _snapshot_state(ns, *args, **kwargs):
+    global _parts
     # A helper is defined again at each start; a user variable that took its name is saved like any other.
-    args = ({k: v for k, v in ns.items() if v is not _HELPERS.get(k, _NOTHING)}, *args)
+    kept = {k: v for k, v in ns.items() if v is not _HELPERS.get(k, _NOTHING)}
+    args = (kept, *args)
     original = dill.dump
     dill.dump = _fast_dump
+    _parts = []
     try:
         with warnings.catch_warnings():  # what is not saved is named at the next restart
             warnings.simplefilter("ignore")
             result = _dill_snapshot_state(*args, **kwargs)
+            if "error" not in result:
+                try:
+                    _save_groups(Path(args[1] + ".shared"), Path(args[2]), kept, result["saved"])
+                except Exception as exc:  # the snapshot itself is complete
+                    if not _links_failed:
+                        _links_failed.append(exc)  # said once
+                        print(f"[liens entre variables non enregistrés: {exc!r}]", file=sys.__stderr__)
     finally:
         dill.dump = original
+        _parts = None
+        _class_blobs.clear()
     if "error" not in result and os.path.basename(args[1]) == "state.snap":
         _save_extra(Path(args[1]).with_name("state.extra.json"), ns)
     return result
