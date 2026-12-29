@@ -1,0 +1,453 @@
+"""Kernel-side helpers for the tamtsit MCP host (NOT part of upstream rlm).
+
+Imported by the bootstrap cell. Keeps the upstream package untouched: compat
+shims for the old run_cmd/spawn_cmd API, a CodeGraph helper, and small state
+helpers built on rlm's own snapshot/variables code.
+"""
+from __future__ import annotations
+
+import asyncio
+import builtins
+import gc
+import io
+import os
+import json
+import pickle
+import shlex
+import stat
+import sys
+import threading
+import time
+import types
+import warnings
+from pathlib import Path
+
+import dill
+from rlm import repl as _repl
+from rlm import variables as _variables
+from rlm.bash import BashHandle as _BashHandle
+from rlm.bash import bash as _bash
+
+__all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait"]
+
+os.environ.pop("MallocLargeCache", None)  # read by malloc at start: for this process only, not for bash commands
+
+_STATE_DIR = Path(os.environ.get("UHX_STATE_DIR") or Path.home() / ".claude" / "state")
+
+
+class ExitBlocked(RuntimeError):
+    pass
+
+
+def _blocked_exit(*_args, **_kwargs):
+    # Upstream lets SystemExit escape the event loop and end the kernel (state lost): fail the cell instead.
+    raise ExitBlocked("sys.exit()/exit()/quit() are disabled in this REPL: they would stop the kernel and lose its state")
+
+
+sys.exit = _blocked_exit
+builtins.exit = builtins.quit = _blocked_exit
+
+
+class _NeedsDill(Exception):
+    pass
+
+
+class _FastPickler(pickle.Pickler):
+    """C pickler for plain data. Anything made in a cell must go by value, which only dill does."""
+
+    def reducer_override(self, obj):
+        owner = obj if isinstance(obj, (type, types.FunctionType)) else type(obj)
+        if getattr(owner, "__module__", None) in (None, "__main__"):
+            raise _NeedsDill
+        return NotImplemented
+
+
+def _fast_dump(value, file, _dill_dump=dill.dump) -> None:
+    """dill.dump for snapshots, 10 to 40x faster on lists and dicts; dill.load reads both formats."""
+    buffer = io.BytesIO()
+    try:
+        _FastPickler(_repl._CappedWriter(buffer, file._limit), protocol=5).dump(value)
+    except _repl._SnapshotSizeLimitExceeded:
+        raise
+    except Exception:
+        _dill_dump(value, file)
+    else:
+        file.write(buffer.getbuffer())
+
+
+_dill_snapshot_state = _repl._snapshot_state
+
+
+def _snapshot_state(*args, **kwargs):
+    original = dill.dump
+    dill.dump = _fast_dump
+    try:
+        with warnings.catch_warnings():  # what is not saved is named at the next restart
+            warnings.simplefilter("ignore")
+            result = _dill_snapshot_state(*args, **kwargs)
+    finally:
+        dill.dump = original
+    if "error" not in result and os.path.basename(args[1]) == "state.snap":
+        _save_extra(Path(args[1]).with_name("state.extra.json"))
+    return result
+
+
+_ENV_AT_START = dict(os.environ)
+
+
+def _save_extra(path: Path) -> None:
+    """What a snapshot does not hold: the cwd, and the names (never the values: secrets) of changed env variables."""
+    try:
+        env = sorted(k for k in {*os.environ, *_ENV_AT_START} if os.environ.get(k) != _ENV_AT_START.get(k))
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"cwd": os.getcwd(), "env": env}))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+_repl._snapshot_state = _snapshot_state
+
+
+class CmdResult:
+    """Old run_cmd result shape on top of rlm's BashResult (stdout and stderr are merged)."""
+
+    def __init__(self, result) -> None:
+        self.returncode = self.exit_code = result.exit_code
+        self.stdout = self.output = result.output
+        self.stderr = ""
+        self.duration = result.duration
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+    def tail(self, lines: int = 30, stream: str = "combined") -> str:
+        parts = self.stdout.splitlines()
+        return "\n".join(parts[-lines:]) if lines > 0 else self.stdout
+
+    def __repr__(self) -> str:
+        return f"CmdResult(rc={self.returncode}, dur={self.duration:.2f}s, output={self.stdout[-600:]!r})"
+
+
+def _wrap(command: str, cwd: str | None, env_extra: dict[str, str] | None) -> str:
+    pre = ""
+    if cwd:
+        pre += f"cd {shlex.quote(cwd)} || exit 1\n"
+    if env_extra:
+        pre += "export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in env_extra.items()) + "\n"
+    return pre + command
+
+
+async def run_cmd(command: str, timeout: float | None = 600.0, cwd: str | None = None, env_extra: dict[str, str] | None = None) -> CmdResult:
+    """Compat: `await run_cmd(cmd)`; prefer `await bash(cmd)`."""
+    return CmdResult(await _bash(_wrap(command, cwd, env_extra), timeout=timeout))
+
+
+async def spawn_cmd(command: str, timeout: float | None = 600.0, cwd: str | None = None, env_extra: dict[str, str] | None = None):
+    """Compat: `h = await spawn_cmd(cmd)`; prefer `h = bash(cmd)`."""
+    return _bash(_wrap(command, cwd, env_extra), timeout=timeout)
+
+
+def _codegraph_root(start: str | None = None) -> Path | None:
+    cur = Path(start or os.getcwd()).resolve()
+    for candidate in (cur, *cur.parents):
+        if (candidate / ".codegraph").is_dir():
+            return candidate
+    return None
+
+
+_cg_lock = asyncio.Lock()
+_cg_synced: dict[Path, float] = {}  # root -> start of its last successful sync
+
+
+async def _cg_sync(root: Path) -> bool:
+    """Index the files as they are now. Parallel callers share a sync, if it started after they asked."""
+    asked = time.monotonic()
+    async with _cg_lock:
+        for attempt in range(4):
+            if _cg_synced.get(root, 0.0) >= asked:
+                return True
+            started = time.monotonic()
+            res = await _bash(_wrap("codegraph sync -q", str(root), None), timeout=60)
+            if res.exit_code == 0:
+                _cg_synced[root] = started
+                return True
+            await asyncio.sleep(0.5 * (attempt < 3))  # another session may hold the index lock
+    return False
+
+
+async def cg(query: str, cwd: str | None = None, timeout: float = 30.0) -> str:
+    """CodeGraph `explore` text for `query` (empty-handed message if no .codegraph/ index)."""
+    root = _codegraph_root(cwd)
+    if root is None:
+        return "[no .codegraph/ index found in current or parent directories]"
+    # explore never syncs by itself, and no MCP daemon watches the files any more
+    stale = "" if await _cg_sync(root) else "[index not synced: results may be stale]\n"
+    res = await run_cmd(f"codegraph explore {shlex.quote(query)}", timeout=timeout, cwd=str(root))
+    return stale + (res.stdout if res.ok else f"[codegraph error rc={res.returncode}]\n{res.tail(40)}")
+
+
+def state() -> str:
+    """One line per variable you made (name, type, size/shape/value)."""
+    rows = _variables.describe(_repl._user_ns, _repl._ALWAYS_SKIP)
+    lines = []
+    for row in rows:
+        extra = row.get("value") or (f"len={row['len']} {row.get('unit', '')}".strip() if "len" in row else "") or (
+            f"shape={row['shape']}" if "shape" in row else "") or row.get("signature", "")
+        lines.append(f"- {row['name']}: {row['type']} {extra}".rstrip())
+    return "\n".join(lines) or "No user variables yet."
+
+
+def _paths(path: str | None) -> tuple[str, str]:
+    snap = path or str(_STATE_DIR / "manual.snap")
+    return snap, snap + ".manifest.json"
+
+
+def save(path: str | None = None) -> dict:
+    """Snapshot the namespace now (dill; 16 MiB per variable, 256 MiB total)."""
+    snap, man = _paths(path)
+    return _repl._snapshot_state(_repl._user_ns, snap, man, _repl.DEFAULT_SNAPSHOT_MAX_BYTES,
+                                 _repl.DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES, False)
+
+
+def load(path: str | None = None) -> dict:
+    """Restore a snapshot made by save()."""
+    return _repl._restore_state(_repl._user_ns, _paths(path)[0])
+
+
+def delete(*names: str) -> str:
+    """Delete variables by name and free memory."""
+    gone = [n for n in names if n in _repl._user_ns]
+    for n in gone:
+        del _repl._user_ns[n]
+    gc.collect()
+    return f"Deleted: {', '.join(gone) or 'nothing'}"
+
+
+def reset() -> str:
+    """Delete every user variable."""
+    names = [r["name"] for r in _variables.describe(_repl._user_ns, _repl._ALWAYS_SKIP)]
+    for n in names:
+        _repl._user_ns.pop(n, None)
+    gc.collect()
+    return f"Reset {len(names)} variables."
+
+
+def last_output(n: int | None = None) -> str:
+    """Full text of truncated py_run output number `n` (the number its notice gives); the latest one by default."""
+    folder = _STATE_DIR / "outputs"
+    kept = sorted(int(p.stem) for p in folder.glob("*.txt") if p.stem.isdigit())
+    if n is None:
+        if not kept:
+            return ""
+        n = kept[-1]
+    if n not in kept:
+        raise ValueError(f"output {n} is not kept; available: {', '.join(map(str, kept)) or 'none'}")
+    return (folder / f"{n}.txt").read_text(encoding="utf-8")
+
+
+async def wait(*handles, timeout: float = 110.0, tail: int = 20) -> str:
+    """State and last lines of background commands, as soon as all have ended or after `timeout` s (they then go on)."""
+    async def ended(h):
+        await h
+
+    for h in handles:
+        h.poll()  # from here on the command is not tied to an await: a timeout or an interrupt leaves it running
+        h._result_consumed = True  # reported here: no [bash terminé] line on top
+    tasks = [asyncio.ensure_future(ended(h)) for h in handles]
+    try:
+        await asyncio.wait(tasks, timeout=timeout)
+    finally:
+        for t in tasks:
+            t.cancel()
+        for h in handles:
+            h._result_consumed = h._done.is_set()
+    blocks = []
+    for h in handles:
+        res, lines = h.poll(), h.output().splitlines()
+        state_ = f"code {res.exit_code}, {res.duration:.1f} s" if res else f"en cours, {time.monotonic() - h._started:.1f} s"
+        if len(lines) > tail:
+            state_ += f", {tail} dernières lignes sur {len(lines)}"
+        name = f" {h.command[:80]!r}" if len(handles) > 1 else ""
+        blocks.append("\n".join([f"[{state_}]{name}", *lines[max(0, len(lines) - tail):]]))
+    return "\n".join(blocks)
+
+
+def view(path: str, start: int = 1, n: int = 80) -> str:
+    """Lines start..start+n-1 of a text file, numbered like Read (`<n>\\t<line>`)."""
+    lines = Path(path).expanduser().read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(start, 1)
+    end = min(len(lines), start - 1 + n)
+    body = "\n".join(f"{i}\t{lines[i - 1]}" for i in range(start, end + 1))
+    return body + (f"\n[... {len(lines) - end} more lines]" if end < len(lines) else "")
+
+
+def edit(path: str, old: str, new: str, count: int = 1) -> str:
+    """Replace `old` by `new`; refuses (file untouched) unless `old` occurs exactly `count` times."""
+    p = Path(path).expanduser()
+    text = p.read_text(encoding="utf-8", newline="")
+    found = text.count(old) if old else 0
+    if found != count:
+        raise ValueError(f"{p}: expected {count} occurrence(s) of `old`, found {found}; file unchanged")
+    p.write_text(text.replace(old, new), encoding="utf-8", newline="")
+    return f"{p}: {count} replacement(s)"
+
+
+# ---- floods of small prints: grouped, or each write costs a protocol frame on both sides ----
+_EAGER_WRITES = 200  # a cell's first writes leave at once: nothing of an ordinary output waits in the kernel
+_GROUP_CHARS = 32_768
+_GROUP_SECONDS = 0.02
+_group_lock = threading.RLock()
+_group: dict = {"key": None, "parts": [], "size": 0, "cell": None, "writes": 0}
+_group_waiting = threading.Event()
+_raw_send = _repl._send
+
+
+def _flush_group() -> None:
+    with _group_lock:
+        parts, _group["parts"], _group["size"] = _group["parts"], [], 0
+        if parts:
+            stream, cell = _group["key"]
+            _raw_send({"event": stream, "id": cell, "text": "".join(parts)})
+
+
+def _send_in_order(event) -> None:
+    with _group_lock:
+        _flush_group()
+        _raw_send(event)
+
+
+def _flush_late_groups() -> None:
+    while True:
+        _group_waiting.wait()
+        time.sleep(_GROUP_SECONDS)
+        _group_waiting.clear()
+        _flush_group()
+
+
+_tagged_write = _repl._TaggedWriter.write
+
+
+def _grouped_write(self, text) -> int:
+    cell = _repl._current_cell.get()
+    with _group_lock:  # always taken before the writer's own lock
+        if not isinstance(text, str) or len(text) >= _GROUP_CHARS:
+            return _tagged_write(self, text)
+        if cell != _group["cell"]:
+            _group["cell"], _group["writes"] = cell, 0
+        _group["writes"] += 1
+        if _group["writes"] <= _EAGER_WRITES:
+            return _tagged_write(self, text)
+        if _group["key"] != (self._stream, cell):
+            _flush_group()
+            _group["key"] = (self._stream, cell)
+        _group["parts"].append(text)
+        _group["size"] += len(text)
+        if _group["size"] >= _GROUP_CHARS:
+            _flush_group()
+        elif not _group_waiting.is_set():
+            _group_waiting.set()
+    return len(text)
+
+
+_repl._send = _send_in_order
+_repl._TaggedWriter.write = _grouped_write
+_repl._TaggedWriter.flush = lambda self: _flush_group()
+threading.Thread(target=_flush_late_groups, daemon=True).start()
+
+
+# ---- a command killed with its interrupted cell: show what it had printed ----
+PARTIAL_CAP = 3000
+_wait = _BashHandle._wait
+
+
+async def _wait_shown(self):
+    try:
+        return await _wait(self)
+    except asyncio.CancelledError:
+        # Harness interrupt of a one-shot command (a cancel made by the cell itself stays silent). Printed before the
+        # kill: gather() ends the cell as soon as its first command is dead.
+        if self._owned and _repl._active["interrupted"]:
+            text = self._buffer.text().rstrip()
+            cut = f"[... {len(text) - PARTIAL_CAP} chars cut ...]\n" if len(text) > PARTIAL_CAP else ""
+            print(f"[bash interrompu] {self.command[:200]!r}, sortie partielle:\n{cut}{text[-PARTIAL_CAP:] or '(aucune)'}")
+        raise
+
+
+_BashHandle._wait = _wait_shown
+
+
+# ---- activity journal: what a cell really did (bash, files), read by the host after each cell ----
+_ACT = os.environ.get("UHX_ACTIONS")
+_ROOTS = tuple(str(p) + "/" for p in (Path.home(), "/tmp", "/private/tmp", "/private/var/folders", "/var/folders", "/Volumes"))
+_NOISE = tuple(str(p) + "/" for p in {sys.prefix, sys.base_prefix, os.path.realpath(sys.base_prefix), Path(__file__).parent,
+                                      Path.home() / ".claude" / "state", Path.home() / "Library" / "Caches"})
+
+
+def _emit(**action) -> None:
+    os.write(_act_fd, (json.dumps(action, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
+
+
+def _user_path(raw) -> str | None:
+    if not isinstance(raw, (str, bytes, os.PathLike)):
+        return None  # already a file descriptor
+    p = os.path.abspath(os.fsdecode(raw))
+    if not p.startswith(_ROOTS) or p.startswith(_NOISE) or "/site-packages/" in p or p.endswith(".pyc"):
+        return None
+    return p
+
+
+def _audit(event: str, args: tuple) -> None:
+    try:
+        if event == "open":
+            p = _user_path(args[0])
+            if not p:
+                return
+            if (args[2] or 0) & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+                _emit(k="write", p=p)
+            else:
+                st = os.stat(p)
+                if stat.S_ISREG(st.st_mode):
+                    _emit(k="read", p=p, n=st.st_size)
+        elif event in ("os.remove", "os.rmdir", "shutil.rmtree"):
+            # rmtree deletes its content through a dir_fd: those names are not relative to the cwd, and the tree is logged
+            if event != "shutil.rmtree" and args[1] != -1:
+                return
+            if p := _user_path(args[0]):
+                _emit(k="delete", p=p)
+        elif event in ("os.rename", "shutil.move"):
+            if p := _user_path(args[1]):
+                _emit(k="write", p=p)
+        elif event == "subprocess.Popen":
+            f = sys._getframe(1)
+            while f:  # rlm's own shell and ps: the command itself is logged by _finalize_logged
+                if f.f_code.co_filename.endswith("/rlm/bash.py"):
+                    return
+                f = f.f_back
+            cmd = args[1]
+            _emit(k="bash", c=(cmd if isinstance(cmd, str) else " ".join(map(str, cmd)))[:300], n=0)
+    except Exception:
+        pass  # a journal must never break the cell
+
+
+if _ACT:
+    import tempfile
+
+    tempfile.gettempdir()  # its one-off probe file must not show up as an action
+
+    _act_fd = os.open(_ACT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    _finalize = _BashHandle._finalize
+
+    def _finalize_logged(self, exit_code, output=None):
+        try:  # before the original: the awaiting cell may end as soon as it returns
+            if not self._done.is_set():
+                _emit(k="bash", c=self.command[:300], x=exit_code, s=round(time.monotonic() - self._started, 1),
+                      n=len(self._buffer.text() if output is None else output))
+        except Exception:
+            pass
+        return _finalize(self, exit_code, output)
+
+    _BashHandle._finalize = _finalize_logged
+    sys.addaudithook(_audit)

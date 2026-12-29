@@ -114,17 +114,18 @@ L'économie de tokens dépend de l'usage. Sur un journal réel de 242 appels, el
 
 - macOS et [Homebrew](https://brew.sh)
 - Claude Code et/ou Claude Desktop
-- Facultatif : CodeGraph pour `cg()`, `deckcraft-cli` pour prévisualiser des présentations
+- Facultatif : CodeGraph pour `cg()`, [`deckcraft-cli`](https://github.com/storytold/deckcraft/releases) pour prévisualiser des présentations
 
 `install.sh` installe lui-même Python 3.14 et `uv` s'ils manquent.
 
 ### Étapes
 
 1. Quitter Claude.
-2. Lancer l'installation depuis le dossier du dépôt :
+2. Récupérer le dépôt et lancer l'installation :
 
    ```bash
-   ./install.sh
+   git clone https://github.com/recursive-rainbow/Tamtsit_Harness.git
+   cd Tamtsit_Harness && ./install.sh
    ```
 
 3. Rouvrir Claude et vérifier que `tamtsit` apparaît dans `/mcp` (Claude Code) ou dans Réglages > Développeur (Claude Desktop).
@@ -186,4 +187,4 @@ cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest test_tamtsit
 
 ## Licence
 
-Le noyau `rlm` est un projet tiers sous licence MIT : voir [`payload/claude/rlm_vendor/LICENSE`](payload/claude/rlm_vendor/LICENSE). Pour le reste du code : **à compléter**.
+Le noyau `rlm` est un projet tiers sous licence MIT : voir [`payload/claude/rlm_vendor/LICENSE`](payload/claude/rlm_vendor/LICENSE). Le reste du code est sous licence [Apache 2.0](LICENSE).

@@ -1,0 +1,923 @@
+"""End-to-end tests for ~/.claude/mcp_tamtsit.py (host) + vendored rlm kernel, over real MCP stdio.
+
+Run:  cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest -v test_tamtsit
+"""
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import Implementation
+# same budget rule as the host: the server inherits CTX_REPLACE_TRIGGER_BYTES
+TRIGGER = int(os.environ.get("CTX_REPLACE_TRIGGER_BYTES") or 4096)
+
+PY = str(Path.home() / ".claude/repl-venv/bin/python")
+SRV = str(Path.home() / ".claude/mcp_tamtsit.py")
+os.environ.pop("NO_COLOR", None)  # set in a py_run kernel: would hide what the server must set itself
+os.environ["UHX_LOG"] = os.path.join(tempfile.mkdtemp(prefix="uhx-log-"), "log.jsonl")  # never the user's real journal
+
+
+def text(r):
+    return "\n".join(getattr(c, "text", "") for c in r.content)
+
+
+@contextlib.asynccontextmanager
+async def server(cwd=None, client=None, **env):
+    own = cwd is None  # a caller-supplied cwd keeps its state dir across servers (persistence test)
+    cwd = cwd or tempfile.mkdtemp(prefix="uhx-test-")
+    params = StdioServerParameters(command=PY, args=[SRV], env=dict(os.environ, **{"CLAUDE_CODE_SESSION_ID": "", **env}), cwd=cwd)
+    try:
+        async with stdio_client(params) as (r, w):
+            async with ClientSession(r, w, client_info=client and Implementation(name=client, version="1")) as s:
+                s.init = await s.initialize()
+                s.cwd = cwd
+                yield s
+    finally:
+        if own:
+            cleanup_state(cwd)
+
+
+def cleanup_state(cwd):
+    shutil.rmtree(Path.home() / ".claude/state/kernels" / hashlib.sha1(os.path.realpath(cwd).encode()).hexdigest()[:12],
+                  ignore_errors=True)
+
+
+async def run(s, code, timeout=30, to=90):
+    r = await asyncio.wait_for(s.call_tool("py_run", dict(code=code, timeout=timeout)), to)
+    return text(r)
+
+
+def pgrep(pattern: str) -> str:
+    # [x] trick keeps pgrep from matching its own shell
+    pat = "[" + pattern[0] + "]" + pattern[1:]
+    return subprocess.run(f"pgrep -f '{pat}'", shell=True, capture_output=True, text=True).stdout.strip()
+
+
+class Basics(unittest.IsolatedAsyncioTestCase):
+    async def test_single_tool_and_instructions(self):
+        async with server() as s:
+            self.assertTrue(s.init.instructions)
+            self.assertIn("bash(", s.init.instructions)
+            self.assertLess(len(s.init.instructions), 3000)  # always in context: what the tool description says is not repeated
+            self.assertEqual({t.name for t in (await s.list_tools()).tools}, {"py_run"})
+
+    async def test_expr_state_traceback_syntax(self):
+        async with server() as s:
+            self.assertEqual(await run(s, "1+1"), "2")
+            await run(s, "data = [1, 2, 3]\ndef f(x):\n    return x * 2")
+            self.assertEqual(await run(s, "sum(data) + f(2)"), "10")
+            self.assertIn("data: list", await run(s, "state()"))
+            r = await run(s, "def g():\n    return 1/0\ng()")
+            self.assertIn("return 1/0", r)  # source line comes from linecache <cell-N>
+            self.assertIn("ZeroDivisionError", r)
+            self.assertIn("SyntaxError", await run(s, "def ("))
+            self.assertIn("[stderr]\ne1", await run(s, "import sys; print('e1', file=sys.stderr)"))
+            self.assertIn("Deleted: data", await run(s, "delete('data')"))
+
+    async def test_bash_api_and_compat(self):
+        async with server() as s:
+            r = await run(s, "r = await bash('echo out1; echo err1 >&2; echo out2; exit 3')\n(r.exit_code, r.output)")
+            self.assertEqual(r, "(3, 'out1\\nerr1\\nout2\\n')")
+            self.assertEqual(await run(s, "(await run_cmd('echo hi')).stdout"), "hi\n")
+            self.assertIn("hello", await run(s, "%%bash\necho hello"))
+            self.assertIn("[exit 2]", await run(s, "%%bash\nexit 2"))
+            self.assertIn("EDITOR=true", await run(s, "(await bash('echo EDITOR=$EDITOR PAGER=$PAGER')).output + ''"))
+
+    async def test_chdir_and_environ_persist(self):
+        async with server() as s:
+            self.assertIn("/tmp", await run(s, "import os; os.chdir('/tmp'); (await bash('pwd')).output"))
+            self.assertIn("v42", await run(s, "os.environ['UHX_T'] = 'v42'; (await bash('echo $UHX_T')).output"))
+
+    @unittest.skipUnless(shutil.which("codegraph"), "codegraph not installed")
+    async def test_cg_sees_a_file_added_after_indexing(self):
+        d = tempfile.mkdtemp(prefix="uhx-cg-")
+        Path(d, "a.py").write_text("def alpha_one(): return 1\n")
+        subprocess.run(["codegraph", "init", d], check=True, capture_output=True)
+        Path(d, "b.py").write_text("def beta_two(): return alpha_one()\n")
+        async with server() as s:
+            self.assertIn("b.py", await run(s, f"await cg('beta_two', cwd={d!r})"))
+            r = await run(s, "import asyncio, pathlib\n"
+                             f"rs = await asyncio.gather(*[cg('beta_two', cwd={d!r}) for _ in range(6)])\n"
+                             "print(sum('not synced' in r for r in rs), all('b.py' in r for r in rs))\n"
+                             f"pathlib.Path({d!r}, 'c.py').write_text('def gamma_three(): return 3\\n')\n"
+                             f"print('c.py' in await cg('gamma_three', cwd={d!r}))")  # an edit made just after a sync is seen
+            self.assertEqual(r, "0 True\nTrue")
+
+
+class Activity(unittest.IsolatedAsyncioTestCase):
+    async def test_estimate_counts_only_what_claude_would_have_read(self):
+        d = Path(tempfile.mkdtemp(prefix="uhx-est-"))
+        (d / "a.py").write_text("x" * 37_000)
+        (d / "data.jsonl").write_text("y" * 60_000)
+        (d / "huge.py").write_text("z" * 600_000)
+        log = d / "log.jsonl"
+        async with server(UHX_LOG=str(log)) as s:
+            for code in (f"import os; os.chdir({str(d)!r}); t = open('a.py').read()", "t = open('a.py').read()",
+                         "t = open('data.jsonl').read()", "t = open('huge.py').read()",
+                         "for _ in range(4): r = await bash('head -c 20000 /dev/zero | tr \"\\\\0\" a')"):
+                await run(s, code)
+        first, again, data, huge, shell = [json.loads(x)["base"] for x in log.read_text().splitlines()]
+        self.assertGreater(first, 9_000)
+        for base in (again, data, huge):  # already in context; parsed by a program; refused by Read
+            self.assertLess(base, 200)
+        self.assertTrue(5_000 < shell < 7_000, shell)  # the same output four times counts once
+
+    async def test_journal_records_real_actions_and_tokens(self):
+        d = Path(tempfile.mkdtemp(prefix="uhx-act-"))
+        (d / "big.txt").write_text("x" * 37_000)
+        log = d / "log.jsonl"
+        async with server(UHX_LOG=str(log)) as s:
+            self.assertNotIn("ctx", json.dumps((await s.list_tools()).tools[0].model_dump(mode="json")["input_schema"]))
+            await run(s, f"from pathlib import Path\nd = Path({str(d)!r})\nfor _ in range(3): t = (d/'big.txt').read_text()\n"
+                         "(d/'out.txt').write_text('a'); (d/'out.txt').unlink()\nr = await bash('echo hi; exit 3')\nlen(t)")
+            await run(s, "1/0")
+            await run(s, "%%bash\necho shell")
+            await run(s, "print('z' * 50_000)")
+        a, b, c, d = [json.loads(x) for x in log.read_text().splitlines()]
+        self.assertEqual(a["count"], {"bash": 1, "read": 1, "write": 1, "delete": 1})
+        sh = next(x for x in a["actions"] if x["k"] == "bash")
+        self.assertEqual((sh["c"], sh["x"], sh["n"]), ("echo hi; exit 3", 3, 3))
+        self.assertTrue(a["ok"] and a["base"] > 10_000 > a["used"] > 0, a)
+        self.assertEqual((b["ok"], b["actions"], b["base"]), (False, [], b["used"]))
+        self.assertEqual((c["title"], c["count"]["bash"]), ("%%bash", 1))
+        self.assertEqual((a["cut"], d["cut"] > 30_000), (0, True))
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    async def test_rmtree_logs_the_tree_not_wrong_paths(self):
+        d = Path(os.path.realpath(tempfile.mkdtemp(prefix="uhx-act-")))
+        (d / "t" / "sub").mkdir(parents=True)
+        (d / "t" / "sub" / "a.py").write_text("")
+        log = d / "log.jsonl"
+        async with server(UHX_LOG=str(log)) as s:
+            await run(s, f"import shutil; shutil.rmtree({str(d / 't')!r})")
+        acts = json.loads(log.read_text())["actions"]
+        self.assertEqual([a["p"] for a in acts if a["k"] == "delete"], [str(d / "t")])
+
+    async def test_concurrent_calls_do_not_mix_actions(self):
+        log = Path(tempfile.mkdtemp(prefix="uhx-act-")) / "log.jsonl"
+        async with server(UHX_LOG=str(log)) as s:
+            await asyncio.gather(*(run(s, f"(await bash('echo n{i}')).output") for i in range(5)))
+        for rec in map(json.loads, log.read_text().splitlines()):
+            self.assertEqual([x["c"] for x in rec["actions"]], [rec["title"].split("'")[1]])
+
+
+class Resilience(unittest.IsolatedAsyncioTestCase):
+    async def test_systemexit_cancelled_keyboardinterrupt(self):
+        async with server() as s:
+            await run(s, "keep = 41")
+            self.assertIn("disabled in this REPL", await run(s, "import sys; sys.exit(3)"))
+            self.assertIn("disabled in this REPL", await run(s, "exit()"))
+            self.assertIn("CancelledError", await run(s, "import asyncio; raise asyncio.CancelledError()"))
+            self.assertIn("KeyboardInterrupt", await run(s, "raise KeyboardInterrupt()"))
+            self.assertEqual(await run(s, "keep + 1"), "42")
+
+    async def test_raw_systemexit_kills_kernel_but_server_recovers(self):
+        async with server() as s:
+            await run(s, "keep = 3")
+            await asyncio.sleep(1.5)  # first snapshot
+            r = await run(s, "raise SystemExit(1)")
+            self.assertIn("noyau terminé", r)
+            r = await run(s, "keep")
+            self.assertIn("3", r)
+            self.assertIn("redémarré", r)
+
+    async def test_concurrent_calls_isolated(self):
+        async with server() as s:
+            code = "import asyncio\nprint('S{i}')\nawait asyncio.sleep(0.1)\nprint('E{i}')\n'R{i}'"
+            res = await asyncio.gather(*[run(s, code.format(i=i)) for i in range(12)])
+            for i, r in enumerate(res):
+                for j in range(12):
+                    if j != i:
+                        self.assertNotIn(f"S{j}\n", r + "\n")
+                        self.assertNotIn(f"E{j}\n", r + "\n")
+                self.assertIn(f"S{i}", r)
+                self.assertIn(f"E{i}", r)
+
+    async def test_stray_writes_cannot_corrupt_protocol(self):
+        async with server() as s:
+            r = await run(s, "import os, subprocess, threading\nos.system('echo HELLO-FD1')\nos.write(1, b'{garbage}\\n')\n"
+                             "subprocess.run(['echo', 'HELLO-SUB'])\nthreading.Thread(target=lambda: print('bg')).start()\n'done'")
+            self.assertIn("HELLO-FD1", r)
+            self.assertTrue(r.endswith("done"))
+            self.assertEqual(await run(s, "2*2"), "4")
+            self.assertIn("EOFError", await run(s, "input('?')"))
+
+    async def test_async_timeout_keeps_state(self):
+        async with server() as s:
+            await run(s, "keep = 7")
+            t = time.monotonic()
+            r = await run(s, "import asyncio; await asyncio.sleep(60)", timeout=1)
+            self.assertLess(time.monotonic() - t, 5)
+            self.assertIn("[timeout]", r)
+            self.assertEqual(await run(s, "keep"), "7")
+
+    async def test_sync_loop_interrupted_keeps_state(self):
+        async with server() as s:
+            await run(s, "keep = 8")
+            t = time.monotonic()
+            r = await run(s, "while True: pass", timeout=1)
+            self.assertLess(time.monotonic() - t, 6)
+            self.assertIn("[timeout]", r)
+            self.assertEqual(await run(s, "keep"), "8")
+
+    async def test_swallowing_except_and_sync_sleep(self):
+        async with server() as s:
+            r = await run(s, "import time\ntry:\n    time.sleep(60)\nexcept Exception:\n    print('swallowed')", timeout=1)
+            self.assertIn("[timeout]", r)
+            self.assertNotIn("swallowed", r)
+            r = await run(s, "try:\n    while True: pass\nexcept BaseException as e:\n    print('caught', type(e).__name__)", timeout=1)
+            self.assertIn("caught KeyboardInterrupt", r)
+            self.assertEqual(await run(s, "1"), "1")
+
+    async def test_timeout_during_sync_subprocess(self):
+        async with server() as s:
+            r = await run(s, "import subprocess\nsubprocess.run('sleep 40', shell=True)", timeout=1)
+            self.assertIn("[timeout]", r)
+            self.assertEqual(await run(s, "'alive'"), "alive")
+            await asyncio.sleep(0.5)
+            self.assertEqual(pgrep("sleep 40"), "")
+
+    async def test_c_level_hang_kernel_restarted_state_restored(self):
+        async with server(REPL_INTERRUPT_GRACE="2") as s:
+            await run(s, "keep = 7")
+            await asyncio.sleep(1.5)  # let the first snapshot land
+            t = time.monotonic()
+            r = await run(s, "sum(range(10**13))", timeout=1)
+            self.assertLess(time.monotonic() - t, 15)
+            self.assertIn("kernel restarted", r)
+            r = await run(s, "keep")
+            self.assertIn("7", r)
+            self.assertIn("restauré", r)
+
+    async def test_orphan_stuck_kernel_is_killed_by_the_next_server(self):
+        orphan = 0
+        try:
+            async with server() as healthy:
+                kept = int(await run(healthy, "import os; os.getpid()"))
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    async with server() as s:
+                        orphan, host = eval(await run(s, "import os; (os.getpid(), os.getppid())"))
+                        stuck = asyncio.create_task(s.call_tool("py_run", {"code": "sum(range(10**13))"}))
+                        await asyncio.sleep(1)
+                        os.kill(host, 9)  # the kernel's own watchdog thread never gets the GIL back
+                        await asyncio.sleep(3)
+                        stuck.cancel()
+                os.kill(orphan, 0)  # still there
+                async with server() as s:
+                    self.assertEqual(await run(s, "1"), "1")  # not delayed by the cleaning
+                    for _ in range(40):
+                        if not subprocess.run(["ps", "-p", str(orphan), "-o", "pid="], capture_output=True).stdout.strip():
+                            break
+                        await asyncio.sleep(0.25)
+                    else:
+                        self.fail("the orphan kernel still runs")
+                self.assertEqual(int(await run(healthy, "os.getpid()")), kept)
+        finally:
+            if orphan:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(orphan, 9)
+
+    async def test_busy_background_task_does_not_freeze_server(self):
+        async with server(REPL_INTERRUPT_GRACE="2") as s:
+            await run(s, "keep = 5")
+            await asyncio.sleep(1.5)
+            await run(s, "async def bg():\n    while True: pass\nt = asyncio.create_task(bg())\nawait asyncio.sleep(0)", timeout=2)
+            t = time.monotonic()
+            r = await run(s, "1+1", timeout=2)
+            self.assertLess(time.monotonic() - t, 20)
+            r2 = await run(s, "keep + 1", timeout=5)
+            self.assertIn("6", r + r2)
+
+
+class Subprocesses(unittest.IsolatedAsyncioTestCase):
+    async def test_stdin_not_inherited(self):
+        async with server() as s:
+            self.assertEqual(await run(s, "(await bash('cat; echo done', timeout=5)).output"), "done\n")
+
+    async def test_timeout_sigterm_then_group_kill(self):
+        async with server() as s:
+            t = time.monotonic()
+            r = await run(s, "r = await bash('sh -c \"sleep 5551 & sleep 5551 & wait\"', timeout=1); r.output")
+            self.assertLess(time.monotonic() - t, 8)
+            self.assertIn("killed, still running after its 1 s timeout", r)
+            await asyncio.sleep(0.5)
+            self.assertEqual(pgrep("sleep 5551"), "")
+
+    async def test_background_child_does_not_defeat_await(self):
+        async with server() as s:
+            t = time.monotonic()
+            r = await run(s, "r = await bash('sleep 5552 & echo hi', timeout=30); (r.exit_code, r.output.strip())")
+            self.assertLess(time.monotonic() - t, 5)
+            self.assertEqual(r, "(0, 'hi')")
+        await asyncio.sleep(1.5)  # server exit: kernel cleans the lingering background child
+        self.assertEqual(pgrep("sleep 5552"), "")
+
+    async def test_cancelled_one_shot_kills_command(self):
+        async with server() as s:
+            r = await run(s, "await bash('sleep 5553', timeout=120)", timeout=1)
+            self.assertIn("[timeout]", r)
+            await asyncio.sleep(1)
+            self.assertEqual(pgrep("sleep 5553"), "")
+
+    async def test_background_handle_and_completion_notice(self):
+        async with server() as s:
+            await run(s, "h = bash('sleep 5557', timeout=None); h.running")
+            self.assertEqual(await run(s, "h.running"), "True")  # survives across calls
+            self.assertEqual(await run(s, "h.kill(); await asyncio.sleep(0.3); h.running"), "False")
+            await run(s, "bash('echo bgdone')")  # never awaited: background
+            await asyncio.sleep(1.5)
+            self.assertIn("[bash terminé]", await run(s, "1"))
+
+    async def test_output_keeps_first_line_indentation(self):
+        async with server() as s:
+            self.assertEqual(await run(s, "print('\\n    a:\\n      b: 1')"), "    a:\n      b: 1")
+            self.assertEqual(await run(s, "import sys; _ = sys.stderr.write('  err\\n')"), "[stderr]\n  err")
+
+    async def test_completion_notice_named_handle_and_dedup(self):
+        async with server() as s:
+            # a named handle that ends between calls is announced on the next call
+            await run(s, "h1 = bash('sleep 0.5; echo n1')")
+            await asyncio.sleep(1.5)
+            r = await run(s, "2")
+            self.assertIn("[bash terminé]", r)
+            self.assertIn("n1", r)
+            # by design (upstream rlm): reading the handle in the next cell withdraws its notice, the output is shown instead
+            await run(s, "h2 = bash('sleep 0.5; echo n2')")
+            await asyncio.sleep(1.5)
+            r = await run(s, "h2.output().strip()")
+            self.assertNotIn("[bash terminé]", r)
+            self.assertEqual(r, "n2")
+
+    async def test_multibyte_and_buffer_cap(self):
+        async with server() as s:
+            r = await run(s, "r = await bash(\"python3 -c \\\"import sys;sys.stdout.write('a'+'é'*70000)\\\"\")\n(r.output.count('\\ufffd'), len(r.output))")
+            self.assertEqual(r, "(0, 70001)")
+            r = await run(s, "r = await bash(\"head -c 8000000 /dev/zero | tr '\\\\0' x; echo; echo FINAL-END\", timeout=30)\n('FINAL-END' in r.output, len(r.output) < 2_300_000, 'bytes dropped' in r.output)")
+            self.assertEqual(r, "(True, True, True)")
+
+    async def test_many_parallel_commands(self):
+        async with server() as s:
+            r = await run(s, "rs = await asyncio.gather(*[bash('echo ok', timeout=30) for _ in range(120)])\nsum(x.exit_code == 0 for x in rs)")
+            self.assertEqual(r, "120")
+
+    async def test_server_sigkill_cleans_children_and_kernel(self):
+        async with server() as s:
+            await run(s, "h = bash('sleep 5554', timeout=None); h.pid")
+            server_pid = int(await run(s, "import os; os.getppid()"))
+            kernel_pid = int(await run(s, "os.getpid()"))
+            os.kill(server_pid, 9)
+            await asyncio.sleep(3.5)  # kernel watchdog polls the owner every second
+            self.assertEqual(pgrep("sleep 5554"), "")
+            self.assertFalse(subprocess.run(["ps", "-p", str(kernel_pid)], capture_output=True).returncode == 0)
+
+
+def footprint_mb(pid) -> float:
+    out = subprocess.run(["footprint", "-p", str(pid)], capture_output=True, text=True).stdout
+    value, unit = re.search(r"Footprint: ([\d.]+) (\w+)", out).groups()
+    return float(value) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[unit]
+
+
+class Memory(unittest.IsolatedAsyncioTestCase):
+    async def test_freed_memory_goes_back_to_the_system(self):
+        async with server() as s:
+            pid = await run(s, "import os; os.getpid()")
+            await run(s, "z = bytearray(500 << 20)\nz[:] = b'1' * len(z)\ndel z")
+            self.assertLess(footprint_mb(pid), 50)
+            self.assertEqual(await run(s, "(await bash('echo ${MallocLargeCache-unset}')).output.strip()"), "unset")
+
+    async def test_large_kernel_is_reported_once(self):
+        async with server(REPL_MEMORY_WARN_MB="200") as s:
+            r = await run(s, "a = b'1' * (300 << 20); 'made'")
+            self.assertRegex(r, r"made\n\[mémoire\] .*Mo")
+            self.assertNotIn("[mémoire]", await run(s, "1"))
+            await run(s, "del a")
+            self.assertIn("[mémoire]", await run(s, "a = b'1' * (300 << 20)"))  # said again after a decrease
+
+    async def test_runaway_cell_is_interrupted_and_state_kept(self):
+        async with server(REPL_MEMORY_WARN_MB="0", REPL_MEMORY_LIMIT_MB="600") as s:
+            pid = await run(s, "import os, time; keep = 7; os.getpid()")
+            r = await run(s, "x = []\nwhile True:\n    x.append(b'1' * (20 << 20)); time.sleep(0.02)", timeout=30)
+            self.assertIn("[mémoire]", r)
+            self.assertNotIn("[timeout]", r)
+            self.assertEqual(await run(s, "keep, os.getpid()"), f"(7, {pid})")
+            # already above the limit: small cells still run, so the memory can be freed
+            await run(s, "x = b'1' * (580 << 20)")
+            await run(s, "y = b'1' * (60 << 20)")
+            self.assertEqual(await run(s, "time.sleep(1); 'runs'"), "runs")
+            self.assertIn("Deleted", await run(s, "delete('x', 'y')"))
+            self.assertLess(footprint_mb(pid), 100)
+
+    async def test_runaway_c_code_gets_the_kernel_restarted(self):
+        async with server(REPL_MEMORY_LIMIT_MB="400", REPL_INTERRUPT_GRACE="1") as s:
+            await run(s, "keep = 7")
+            await asyncio.sleep(1.5)
+            r = await run(s, "x = list(range(10**9))", timeout=60)  # never gives the GIL back
+            self.assertIn("[mémoire]", r)
+            self.assertIn("redémarré", r)
+            self.assertTrue((await run(s, "keep")).endswith("7"))
+
+
+class Printing(unittest.IsolatedAsyncioTestCase):
+    async def test_many_small_prints_are_fast_and_complete(self):
+        async with server() as s:
+            t = time.monotonic()
+            r = await run(s, "for i in range(100_000): print(i)")
+            self.assertLess(time.monotonic() - t, 0.35)  # was 0.68 s
+            self.assertIn("truncated", r)
+            self.assertEqual(await run(s, "last_output() == '\\n'.join(map(str, range(100_000)))"), "True")
+
+    async def test_grouped_prints_keep_order_and_reach_the_host(self):
+        async with server(REPL_INTERRUPT_GRACE="1") as s:
+            flood = "for i in range(500): print('.', end='')\n"
+            r = await run(s, flood + "import sys\nprint('OUT')\nprint('ERR', file=sys.stderr)\nprint('LAST')\n'result'")
+            self.assertEqual(r, "." * 500 + "OUT\nLAST\n[stderr]\nERR\nresult")
+            self.assertTrue((await run(s, flood + "1/0")).startswith("." * 500 + "\nTraceback"))
+            r = await run(s, flood + "print('BEFORE')\nimport time; time.sleep(0.2)\nsum(range(10**13))", timeout=1)
+            self.assertIn("BEFORE", r)  # sent before the C code froze the kernel, which is then killed
+            r = await run(s, flood + "import threading\nth = [threading.Thread(target=lambda: [print('T' * 5) for _ in range(300)]) for _ in range(4)]\n"
+                             "[x.start() for x in th]; [x.join() for x in th]; None")
+            if "truncated" in r:
+                r = await run(s, "last_output().count('T')")
+                self.assertEqual(r, str(4 * 300 * 5))
+            else:
+                self.assertEqual(r.count("T"), 4 * 300 * 5)
+            r = await run(s, "th = [threading.Thread(target=lambda n=n: [print('x' * n) for _ in range(300)]) for n in (3, 40_000, 3, 40_000)]\n"
+                             "[x.start() for x in th]; [x.join() for x in th]; 'no deadlock'", timeout=20)
+            self.assertTrue(r.endswith("no deadlock"), r[-200:])
+            r = await run(s, flood + "import asyncio\nasync def bg():\n    await asyncio.sleep(0.3); print('LATE')\ntk = asyncio.create_task(bg())")
+            self.assertNotIn("LATE", r)
+            await asyncio.sleep(0.8)
+            self.assertIn("LATE", await run(s, "1"))
+
+
+class Stress(unittest.IsolatedAsyncioTestCase):
+    async def test_many_timeouts_in_a_row(self):
+        async with server() as s:
+            await run(s, "keep = 1")
+            for _ in range(4):
+                self.assertIn("[timeout]", await run(s, "while True: pass", timeout=0.5))
+                self.assertIn("[timeout]", await run(s, "import asyncio; await asyncio.sleep(9)", timeout=0.5))
+            self.assertEqual(await run(s, "keep"), "1")
+
+    async def test_soak_latency_and_memory(self):
+        async with server() as s:
+            kernel_pid = int(await run(s, "import os; os.getpid()"))
+            rss = lambda: int(subprocess.run(["ps", "-o", "rss=", "-p", str(kernel_pid)], capture_output=True, text=True).stdout.strip() or 0) / 1024
+            base = rss()
+            t = time.monotonic()
+            for i in range(300):
+                await run(s, f"print('x'*20000); {i}")
+            self.assertLess((time.monotonic() - t) / 300, 0.3)
+            self.assertLess(rss() - base, 120)
+
+    async def test_client_cancel_kills_child_and_server_survives(self):
+        async with server() as s:
+            t = asyncio.ensure_future(run(s, "await bash('sleep 5556', timeout=120)", timeout=100, to=100))
+            await asyncio.sleep(1.5)
+            t.cancel()
+            with contextlib.suppress(BaseException):
+                await t
+            await asyncio.sleep(2)
+            self.assertEqual(await run(s, "'alive'"), "alive")
+            self.assertEqual(pgrep("sleep 5556"), "")
+
+    async def test_cancel_does_not_cost_the_next_call(self):
+        async def cancel(s, code, after):
+            t = asyncio.create_task(run(s, code, timeout=60))
+            await asyncio.sleep(after)
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
+
+        async with server() as s:
+            pid = await run(s, "import os, time; v = 1; os.getpid()")
+            await cancel(s, "await asyncio.sleep(60)", 0.5)
+            self.assertEqual(await run(s, "os.getpid()", timeout=2), pid)
+            # swallows the interrupt and ends 3 s later: the next call waits for it outside its own timeout
+            await cancel(s, "try: time.sleep(60)\nexcept KeyboardInterrupt: time.sleep(3)\nv = 2", 0.5)
+            self.assertEqual(await run(s, "os.getpid(), v", timeout=1), f"({pid}, 2)")
+
+    async def test_cancel_during_boot_leaves_no_half_ready_kernel(self):
+        for after in (0.03, 0.06, 0.09, 0.12, 0.15):
+            async with server() as s:
+                t = asyncio.create_task(run(s, "1"))
+                await asyncio.sleep(after)
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
+                self.assertEqual(await run(s, "(await bash('echo ok')).output.strip()"), "ok", after)
+
+    async def test_100_queued_calls_with_subprocesses(self):
+        async with server() as s:
+            code = "r = await bash('echo {i}', timeout=30)\nr.output.strip()"
+            res = await asyncio.gather(*[run(s, code.format(i=i)) for i in range(100)])
+            self.assertEqual(res, [str(i) for i in range(100)])
+
+
+class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
+    async def test_truncation_and_last_output(self):
+        async with server() as s:
+            r = await run(s, "print('\\n'.join(str(i) for i in range(200000)))")
+            self.assertLess(len(json.dumps(r, ensure_ascii=False).encode()), TRIGGER)  # under context-mode's trigger
+            self.assertIn("truncated", r)
+            self.assertEqual(await run(s, "len(last_output()) > 1_000_000"), "True")
+
+    async def test_snapshot_restore_across_servers(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-persist-")
+        async with server(cwd=cwd) as s:
+            await run(s, "x = 41\ndef f(n):\n    return n + x\nclass K:\n    pass")
+            await asyncio.sleep(1.5)
+            await run(s, "y = 1")  # a later call keeps the snapshot fresh
+            await asyncio.sleep(6)
+        async with server(cwd=cwd) as s:
+            first = await run(s, "f(1)")
+            self.assertIn("restauré", first)
+            self.assertIn("42", first)
+        async with server(cwd=cwd, REPL_NO_RESTORE="1") as s:
+            self.assertIn("NameError", await run(s, "f(1)"))
+        cleanup_state(cwd)
+
+    async def test_slow_snapshot_does_not_kill_the_next_cell(self):
+        async with server() as s:
+            await run(s, "import time\nclass Slow:\n    def __reduce__(self):\n        time.sleep(8)\n        return (int, ())\n"
+                         "slow = Slow(); mark = 'kept'")
+            await asyncio.sleep(1)  # the snapshot is running: its duration must not count in the cell's timeout
+            self.assertEqual(await run(s, "print(mark, type(slow).__name__)", timeout=2), "kept Slow")
+
+    async def test_stuck_snapshot_is_abandoned_and_state_kept(self):
+        async with server(REPL_SNAPSHOT_TIMEOUT="2") as s:
+            await run(s, "import time\nclass Stuck:\n    def __reduce__(self):\n        time.sleep(60)\n        return (int, ())\n"
+                         "stuck = Stuck(); mark = 'kept'")
+            await asyncio.sleep(1)
+            t = time.monotonic()
+            r = await run(s, "mark", timeout=2)
+            self.assertIn("[snapshot échoué (plus de 2 s)", r)
+            self.assertTrue(r.endswith("\nkept"), r)
+            self.assertLess(time.monotonic() - t, 10)
+
+    async def test_snapshot_is_fast_and_restores_every_kind(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-fast-")
+        try:
+            async with server(cwd=cwd) as s:
+                await run(s, "import functools, collections, time\nk = 2\ndef f(n):\n    return n * k\n"
+                             "class K:\n    def __init__(self, v): self.v = v\n    def get(self): return self.v\n"
+                             "P = collections.namedtuple('P', 'a b')\n"
+                             "objs = [K(5), P(1, 2), f, lambda: 7]\npart = functools.partial(f, 4)\nmeth = K(9).get\n"
+                             "loop = []; loop.append(loop)\nrows = [{'i': i, 's': 'x%d' % i} for i in range(200000)]\n"
+                             "big = 'z' * (20 << 20)")
+                r = await run(s, "t = time.perf_counter(); rep = save(); (time.perf_counter() - t < 1, [x['name'] for x in rep['skipped']])")
+                self.assertEqual(r, "(True, ['big'])")
+                await asyncio.sleep(6)
+            async with server(cwd=cwd) as s:
+                r = await run(s, "print(objs[0].get(), objs[1].b, objs[2](3), objs[3](), part(), meth(), loop[0] is loop, len(rows), rows[-1]['s'])")
+                self.assertIn("5 2 6 7 8 9 True 200000 x199999", r)
+        finally:
+            cleanup_state(cwd)
+
+    async def test_restart_names_what_is_lost(self):
+        async with server() as s:
+            await run(s, "import os\nsmall = 1\nbig = 'z' * (20 << 20)\ngen = (i for i in range(3))\n"
+                         "os.chdir('/usr'); os.environ['UHX_T'] = 'hidden-value'")
+            await asyncio.sleep(1.5)  # first snapshot: immediate
+            await run(s, "small = 2")
+            await run(s, "os._exit(3)")
+            r = await run(s, "import os; print(small, os.getcwd())")
+            self.assertIn("1 /usr", r)
+            self.assertRegex(r, r"il y a \d+ s")
+            lost = next(l for l in r.splitlines() if "non restaur" in l)
+            self.assertIn("big", lost)
+            self.assertIn("gen", lost)
+            self.assertIn("small = 2", r)  # the calls made after the snapshot are listed
+            self.assertIn("UHX_T", r)
+            self.assertNotIn("hidden-value", r)
+            self.assertEqual(await run(s, "small"), "1")  # said once
+
+    async def test_kill_after_timeout_names_the_lost_calls(self):
+        async with server(REPL_INTERRUPT_GRACE="1") as s:
+            await run(s, "v = 1")
+            await asyncio.sleep(1.5)
+            await run(s, "v = 2")
+            self.assertIn("kernel restarted", await run(s, "sum(range(10**13))", timeout=1))
+            r = await run(s, "v")
+            self.assertIn("[noyau redémarré]", r)
+            self.assertIn("'v = 2'", r)
+            self.assertTrue(r.endswith("\n1"), r)
+            self.assertEqual(await run(s, "v"), "1")
+
+    async def test_expired_state_is_reported_to_a_resumed_session(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-exp-")
+        try:
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
+                d = Path(await run(s, "import os; x = 1; os.environ['UHX_STATE_DIR']"))
+                await asyncio.sleep(1.5)
+            os.utime(d / "state.snap", (time.time() - 13 * 3600,) * 2)
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
+                r = await run(s, "'x' in globals()")
+                self.assertRegex(r, r"^\[état précédent non restauré: .*13 h.*\]\nFalse$")
+                self.assertEqual(await run(s, "1"), "1")
+        finally:
+            cleanup_state(cwd)
+
+    async def test_leftover_snapshot_files_are_removed(self):
+        async with server(CLAUDE_CODE_SESSION_ID="tmp-test") as s:
+            pid, d = eval(await run(s, "import os; (os.getpid(), os.environ['UHX_STATE_DIR'])"))
+            await run(s, "import time\nclass Z:\n    def __reduce__(self): time.sleep(20); return (int, ())\na0 = 'x' * 1_000_000\nz = Z()")
+            await asyncio.sleep(6)
+            os.kill(pid, 9)  # in the middle of a snapshot
+            await asyncio.sleep(0.5)
+            self.assertTrue(list(Path(d).glob("*.tmp")))
+            await run(s, "1")
+            self.assertEqual(list(Path(d).glob("*.tmp")), [])
+
+    async def test_clean_restart_reports_no_loss(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-clean-")
+        try:
+            async with server(cwd=cwd) as s:
+                await run(s, "x = 1")
+                await asyncio.sleep(1.5)
+            async with server(cwd=cwd) as s:  # restoring imports the helpers early: must not look like a changed variable
+                await run(s, "x")
+                await asyncio.sleep(1.5)
+            async with server(cwd=cwd) as s:
+                r = await run(s, "x")
+                self.assertIn("restauré 1 variable", r)
+                for word in ("non restaur", "perdu", "environnement", "dossier"):
+                    self.assertNotIn(word, r)
+        finally:
+            cleanup_state(cwd)
+
+    async def test_snapshot_warnings_stay_out_of_the_output(self):
+        async with server() as s:
+            await run(s, "import sys\nhooks = sys.get_asyncgen_hooks()")  # dill warns about this one
+            await asyncio.sleep(1.5)
+            self.assertEqual(await run(s, "import warnings; 'clean'"), "clean")
+            self.assertIn("UserWarning: mine", await run(s, "warnings.warn('mine')"))
+
+    async def test_failed_snapshot_is_reported_once(self):
+        async with server(REPL_SNAPSHOT_TIMEOUT="1") as s:
+            await run(s, "import time\nclass Stuck:\n    def __reduce__(self):\n        time.sleep(60)\n        return (int, ())\nstuck = Stuck()")
+            await asyncio.sleep(3)
+            self.assertIn("[snapshot échoué", await run(s, "1"))
+            self.assertNotIn("[snapshot échoué", await run(s, "1"))
+
+    async def test_last_ten_truncated_outputs_are_kept(self):
+        async with server() as s:
+            for i in range(12):
+                r = await run(s, f"print('<{i}>' * 20000)")
+                self.assertIn(f"last_output({i + 1})", r)
+            self.assertEqual(await run(s, "last_output(3)[:3], last_output(12)[:4], last_output()[:4]"), "('<2>', '<11>', '<11>')")
+            self.assertIn("3, 4, 5", await run(s, "last_output(1)"))  # gone: says which ones remain
+            self.assertIn("ValueError", await run(s, "last_output(1)"))
+            self.assertIn("last_output(5)", await run(s, "print(last_output(5))"))  # printing it again stores no copy
+            self.assertEqual(await run(s, "last_output(3)[:3]"), "<2>")
+
+    async def test_interrupted_bash_shows_its_partial_output(self):
+        async with server() as s:
+            r = await run(s, "import asyncio\nawait asyncio.gather(bash('echo STEP_A; sleep 30'), bash('echo STEP_B; sleep 30'))", timeout=2)
+            self.assertIn("STEP_A\n", r)
+            self.assertIn("STEP_B\n", r)
+            self.assertIn("[timeout]", r)
+            r = await run(s, "try:\n    await asyncio.wait_for(bash('echo QUIET; sleep 30'), 1)\nexcept TimeoutError:\n    print('handled')")
+            self.assertEqual(r, "handled")  # the cell cancelled it itself: nothing is added
+
+    async def test_truncation_fills_the_budget_on_whole_lines(self):
+        budget = min(5000, TRIGGER - 300)  # over the full budget, a preview: the rest is rarely read
+        size = lambda r: len(json.dumps(r, ensure_ascii=False).encode())
+        async with server() as s:
+            for code in ("print('x' * 50000)", "print('é\"' * 30000)", "print('\\n' * 9 + 'a\\n' * 40000)",
+                         "print('\\n'.join(f'line {i} ' + 'w' * (i % 90) for i in range(5000)))", "print('x' * 11000 + 'é' * 9000)", f"print('x' * {TRIGGER - 250})"):
+                r = await run(s, code)
+                self.assertLessEqual(size(r), budget, code)
+                self.assertGreater(size(r), budget * 0.95, code)
+            self.assertEqual(await run(s, f"print('x' * {TRIGGER - 350})"), "x" * (TRIGGER - 350))  # what fits is shown whole
+            r = await run(s, "print('\\n'.join(f'line {i} end' for i in range(5000)))")
+            head, tail = re.split(r"\n\n\[\.\.\. .*? \.\.\.\]\n\n", r)
+            for ln in (head + "\n" + tail).splitlines():
+                self.assertRegex(ln, r"^line \d+ end$")  # no line is cut in two
+            missing = int(re.search(r"\[\.\.\. (\d+) chars", r)[1])
+            self.assertEqual(len(head) + missing + len(tail), await self._full_len(s))
+
+    async def _full_len(self, s):
+        return int(await run(s, "len(last_output())"))
+
+    async def test_old_states_are_purged_everywhere(self):
+        home = Path(tempfile.mkdtemp(prefix="uhx-home-"))
+        (home / ".claude").mkdir()
+        (home / ".claude/rlm_vendor").symlink_to(Path.home() / ".claude/rlm_vendor")
+        kernels = home / ".claude/state/kernels"
+        cwd = tempfile.mkdtemp(prefix="uhx-purge-")
+        here = kernels / hashlib.sha1(os.path.realpath(cwd).encode()).hexdigest()[:12]
+
+        def make(name, *files, age=30):
+            d = kernels / name
+            for f in files:
+                (d / f).parent.mkdir(parents=True, exist_ok=True)
+                (d / f).write_text("")
+            for p in [*d.rglob("*"), d]:
+                os.utime(p, (time.time() - age * 86400,) * 2)
+            return d
+
+        old = make("a" * 12, "state.snap", "s-1/state.snap")
+        manual = make("b" * 12, "s-1/manual.snap")
+        recent = make("c" * 12, "state.snap", age=5)
+        inner = make("d" * 12, "s-1/state.snap")
+        (inner / "s-1/state.snap").write_text("")  # recent file in an old folder
+        live = make("e" * 12, f"actions-{os.getpid()}.jsonl")
+        other = make("not-a-state", "x")
+        make(here.name, "actions-999999.jsonl", f"actions-{os.getpid()}.jsonl", age=0)
+        try:
+            async with server(cwd=cwd, HOME=str(home)) as s:
+                self.assertEqual(await run(s, "1"), "1")
+                self.assertFalse(old.exists())
+                for d in (manual, recent, inner, live, other):
+                    self.assertTrue(d.exists(), d.name)
+                self.assertFalse((here / "actions-999999.jsonl").exists())  # its server is gone
+                self.assertTrue((here / f"actions-{os.getpid()}.jsonl").exists())
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+    async def test_app_wide_server_hides_the_tool(self):
+        async with server(client="local-agent-mode-tamtsit") as s:
+            self.assertEqual((await s.list_tools()).tools, [])
+        for name in ("claude-ai", "claude-code"):
+            async with server(client=name) as s:
+                self.assertEqual(len((await s.list_tools()).tools), 1)
+
+    async def test_sessions_in_one_folder_are_isolated(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-sess-")
+        kernels = Path.home() / ".claude/state/kernels" / hashlib.sha1(os.path.realpath(cwd).encode()).hexdigest()[:12]
+        old, kept = kernels / "s-old", kernels / "s-kept"
+        for d in (old, kept):
+            d.mkdir(parents=True)
+        (kept / "manual.snap").write_text("x")
+        for d in (old, kept):
+            os.utime(d, (1, 1))
+        try:
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="A") as a, server(cwd=cwd, CLAUDE_CODE_SESSION_ID="B") as b:
+                await run(a, "secret = 'from A'\nprint('A' * 50_000)")
+                await run(b, "print('B' * 50_000)")
+                self.assertEqual(await run(a, "set(last_output().strip())"), "{'A'}")
+                self.assertIn("NameError", await run(b, "secret"))
+                await asyncio.sleep(6)
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="A") as a:  # resumed session
+                self.assertIn("from A", await run(a, "secret"))
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="C") as c:
+                self.assertNotIn("restauré", await run(c, "1"))
+            self.assertEqual((old.exists(), kept.exists()), (False, True))
+        finally:
+            cleanup_state(cwd)
+
+    async def test_manual_save_load_reset(self):
+        async with server() as s:
+            await run(s, "a = {'k': [1, 2, 3]}\ndef h():\n    return 'ok'")
+            self.assertIn("'saved'", await run(s, "save()"))
+            self.assertIn("Reset 2", await run(s, "reset()"))
+            self.assertIn("NameError", await run(s, "h()"))
+            self.assertIn("'restored'", await run(s, "load()"))
+            self.assertEqual(await run(s, "h()"), "ok")
+
+
+class Waiting(unittest.IsolatedAsyncioTestCase):
+    async def test_wait_reports_end_or_progress_without_killing(self):
+        async with server() as s:
+            await run(s, "h = bash('seq 1 50; sleep 1.5; echo done; exit 3', timeout=None)")
+            r = await run(s, "await wait(h, timeout=0.7, tail=2)")
+            self.assertRegex(r, r"^\[en cours, \d+\.\d s, 2 dernières lignes sur 50\]\n49\n50$")
+            t = time.monotonic()
+            r = await run(s, "await wait(h, tail=2)")
+            self.assertRegex(r, r"^\[code 3, \d+\.\d s, 2 dernières lignes sur 51\]\n50\ndone$")  # and no [bash terminé] notice
+            self.assertLess(time.monotonic() - t, 5)
+            self.assertNotIn("bash terminé", await run(s, "1"))
+            r = await run(s, "await wait(bash('echo a'), bash('echo b'))")
+            self.assertRegex(r, r"(?s)code 0.*echo a.*\na\n.*code 0.*echo b.*\nb$")
+            await run(s, "h = bash('sleep 30', timeout=None)")
+            self.assertIn("[timeout]", await run(s, "await wait(h)", timeout=1))
+            self.assertEqual(await run(s, "h.running"), "True")
+            await run(s, "h.kill()")
+            self.assertNotIn("wait", await run(s, "state()"))
+
+
+class Tracebacks(unittest.IsolatedAsyncioTestCase):
+    async def test_library_frames_are_folded(self):
+        async with server() as s:
+            r = await run(s, "import json\ndef load(x):\n    return json.loads(x)\nload('{bad')")
+            for part in ('File "<cell-', "in <module>", "in load", "return json.loads(x)", "JSONDecodeError: Expecting", "decoder.py", "in raw_decode"):
+                self.assertIn(part, r)
+            self.assertNotIn("json/__init__.py", r)
+            n = int(re.search(r"2 library frames hidden, all in last_output\((\d+)\)", r)[1])
+            self.assertIn("json/__init__.py", await run(s, f"print(last_output({n}))"))
+            r = await run(s, "try:\n    1/0\nexcept ZeroDivisionError as e:\n    raise ValueError('second') from e")
+            self.assertIn("ZeroDivisionError", r)
+            self.assertIn("direct cause", r)
+            self.assertNotIn("hidden", r)
+
+    async def test_frames_of_the_user_files_are_kept(self):
+        async with server() as s:
+            r = await run(s, "import sys, pathlib\npathlib.Path('mymod.py').write_text('import json\\ndef a(f): return b(f)\\ndef b(f): return json.loads(\\'x\\', object_hook=f)\\n')\n"
+                             "sys.path.insert(0, '.'); import mymod; mymod.a(None)")
+            self.assertEqual(r.count("mymod.py"), 2, r)
+
+
+class V2(unittest.IsolatedAsyncioTestCase):
+    async def test_plain_text_and_str_results(self):
+        async with server() as s:
+            r = await asyncio.wait_for(s.call_tool("py_run", dict(code="'a\\nb « é »'")), 30)
+            self.assertIsNone(r.structured_content)
+            self.assertEqual(text(r), "a\nb « é »")
+            self.assertEqual(await run(s, "repr('x')"), "'x'")  # one unrepr only
+            self.assertEqual(await run(s, "''"), "''")
+            self.assertEqual(await run(s, "b'x'"), "b'x'")
+
+    async def test_multibyte_truncation_under_budget(self):
+        async with server() as s:
+            r = await run(s, "print('é\"\\n' * 50000)")
+            self.assertIn("truncated", r)
+            self.assertLess(len(json.dumps(r, ensure_ascii=False).encode()), TRIGGER)
+
+    async def test_view_and_edit(self):
+        async with server() as s:
+            p = os.path.join(s.cwd, "f.txt")
+            Path(p).write_bytes(b"a\r\nb\r\nb\r\n" + b"x\n" * 100)
+            self.assertTrue((await run(s, f"view({p!r}, 2, 2)")).startswith("2\tb\n3\tb\n[... 100 more lines]"))
+            self.assertIn("found 2", await run(s, f"edit({p!r}, 'b', 'c')"))
+            self.assertIn("2 replacement", await run(s, f"edit({p!r}, 'b', 'c', count=2)"))
+            self.assertTrue(Path(p).read_bytes().startswith(b"a\r\nc\r\nc\r\n"))  # CRLF kept
+            self.assertIn("found 0", await run(s, f"edit({p!r}, '', 'z')"))
+
+    async def test_state_files_private(self):
+        async with server() as s:
+            await run(s, "print('z' * 20000)")
+            sd = Path.home() / ".claude/state/kernels" / hashlib.sha1(os.path.realpath(s.cwd).encode()).hexdigest()[:12]
+            self.assertEqual(sd.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((sd / "outputs" / "1.txt").stat().st_mode & 0o777, 0o600)
+
+
+DOC_BUILD = """
+import pymupdf, pymupdf4llm, pptx, tempfile, os
+from pptx.util import Inches
+from pptx.chart.data import CategoryChartData
+from pptx.enum.chart import XL_CHART_TYPE
+W = tempfile.mkdtemp(prefix='uhx-doc-')
+p = pptx.Presentation()
+s = p.slides.add_slide(p.slide_layouts[1]); s.shapes.title.text = 'Constats réseau'
+s.placeholders[1].text_frame.text = 'Goulot 1 GbE'
+s = p.slides.add_slide(p.slide_layouts[5]); s.shapes.title.text = 'Débits'
+cd = CategoryChartData(); cd.categories = ['Câble', 'Wi-Fi 6']; cd.add_series('Mo/s', (112, 68))
+s.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(2), Inches(4), Inches(3), cd)
+t = s.shapes.add_table(2, 2, Inches(5.5), Inches(2), Inches(3), Inches(1)).table
+t.cell(0, 0).text, t.cell(0, 1).text, t.cell(1, 0).text, t.cell(1, 1).text = 'NAS', 'IP', 'DH2300', '192.0.2.10'
+p.save(f'{W}/deck.pptx')
+html = ''.join(f'<h2>Section {i}</h2><p>{"Texte de démonstration éèà. " * 120}</p>' for i in range(60))
+story = pymupdf.Story(html=html); w = pymupdf.DocumentWriter(f'{W}/big.pdf'); r = pymupdf.paper_rect('a4'); more = 1
+while more:
+    dev = w.begin_page(r); more, _ = story.place(r + (50, 50, -50, -50)); story.draw(dev); w.end_page()
+w.close()
+"""
+
+
+class Documents(unittest.IsolatedAsyncioTestCase):
+    """PDF/PPTX work stays inside the REPL: the document goes into variables, only a short answer comes back."""
+
+    async def test_pptx_generate_and_read_back(self):
+        async with server() as s:
+            self.assertEqual(await run(s, DOC_BUILD, timeout=60), "[ok]")
+            r = await run(s, "d = pptx.Presentation(f'{W}/deck.pptx'); sh = d.slides[1].shapes\n"
+                             "ch = [x.chart for x in sh if x.has_chart][0]; tb = [x.table for x in sh if x.has_table][0]\n"
+                             "(len(d.slides), d.slides[0].shapes.title.text, list(ch.plots[0].series[0].values), tb.cell(1, 1).text)")
+            self.assertEqual(r, "(2, 'Constats réseau', [112.0, 68.0], '192.0.2.10')")
+
+    async def test_pdf_read_stays_in_repl(self):
+        async with server() as s:
+            await run(s, DOC_BUILD, timeout=60)
+            r = await run(s, "doc = pymupdf.open(f'{W}/big.pdf'); md = pymupdf4llm.to_markdown(doc, use_ocr=False)\n"
+                             "heads = [l for l in md.splitlines() if l.startswith('#')]\n"
+                             "f'{doc.page_count} pages, {len(md)} chars, {len(heads)} headings, last={heads[-1]}'", timeout=120)
+            self.assertRegex(r, r"^\d+ pages, \d+ chars, 60 headings, last=#+ \**Section 59\**\s*$")
+            self.assertGreater(int(r.split()[2]), 150_000)  # the document is big ...
+            self.assertLess(len(r), 120)                     # ... the answer is not
+            r = await run(s, "len([p for p in doc if 'Section 42' in p.get_text()])")
+            self.assertEqual(r, "1")
+
+    @unittest.skipUnless(shutil.which("deckcraft-cli"), "deckcraft-cli not installed")
+    async def test_pptx_render_for_visual_check(self):
+        async with server() as s:
+            await run(s, DOC_BUILD, timeout=60)
+            r = await run(s, "c = await bash(f'deckcraft-cli render {W}/deck.pptx --all --scale 1 {W}/png', timeout=120)\n"
+                             "c2 = await bash(f'deckcraft-cli convert {W}/deck.pptx {W}/deck.pdf', timeout=120)\n"
+                             "from PIL import Image\n"
+                             "(c.exit_code, sorted(os.listdir(f'{W}/png')), Image.open(f'{W}/png/slide-02.png').size, "
+                             "c2.exit_code, pymupdf.open(f'{W}/deck.pdf').page_count)", timeout=200, to=240)
+            self.assertEqual(r, "(0, ['slide-01.png', 'slide-02.png'], (720, 540), 0, 2)")  # python-pptx default deck is 4:3
+
+if __name__ == "__main__":
+    unittest.main()

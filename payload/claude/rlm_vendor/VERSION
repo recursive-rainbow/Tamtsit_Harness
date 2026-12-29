@@ -1,0 +1,3 @@
+commit: e787266333bc0ec6957f9f2f818b0cb34bff738f
+license: MIT (see LICENSE)
+vendored on 2026-12-03; identifiers renamed to Tamtsit on 2026-12-28; host-side helpers live in uhx.py
