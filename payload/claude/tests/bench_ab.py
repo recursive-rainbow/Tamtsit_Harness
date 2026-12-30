@@ -1,11 +1,13 @@
 """Compare Claude Code avec et sans Tamtsit sur des tâches à réponse vérifiable (consomme du forfait : ~plafond --budget par essai).
 
-  ~/.claude/repl-venv/bin/python bench_ab.py --reps 3 --model sonnet --out ab.json [--tasks log,code] [--jobs 2]
-Sans tes réglages, hooks ni CLAUDE.md : seul Tamtsit change entre les deux bras. Les outils standard restent disponibles dans les deux.
+  ~/.claude/repl-venv/bin/python bench_ab.py --reps 3 --model sonnet --out ab.json [--tasks log,code] [--jobs 2] [--effort medium] [--claude-md CHEMIN]
+Sans tes réglages, hooks ni CLAUDE.md (sauf --claude-md) : seul Tamtsit change entre les deux bras. Les outils standard restent disponibles dans les deux.
+Avec --out, le flux complet de chaque essai faux est gardé dans <out>.faux/ pour analyse.
 """
-import argparse, asyncio, ast, csv, json, os, random, re, shutil, subprocess, sys, tempfile, time, glob
+import argparse, asyncio, ast, csv, hashlib, json, os, random, re, shutil, subprocess, sys, tempfile, time, glob
 from collections import Counter, defaultdict
 from pathlib import Path
+import bench_taches
 HOME = Path.home(); RLM = HOME / ".claude/rlm_vendor/rlm"
 FMT = " Termine par une seule ligne : REPONSE: <json compact>."
 
@@ -62,24 +64,34 @@ TASKS = {
         "Avec ventes.csv et clients.csv, quel pays a le plus gros total de centimes ? JSON : une chaîne.", "Et quel mois a le plus gros total, tous pays confondus ? JSON : un nombre.",
         "Renomme la fonction calc_total en sum_items partout dans lib/ (commentaires compris), puis lance `python3 test_all.py`. JSON : le nombre affiché.",
         "Combien de lignes WARN du service pay dans app.log ? JSON : un nombre.", "Combien de classes sont définies dans src/repl.py ? JSON : un nombre.", "Quel client a le plus gros total de centimes ? JSON : une chaîne.")],
+    **{k: [x + FMT for x in q] for k, q in bench_taches.QUESTIONS.items()},
 }
 
 
+def prepare(d, task, claude_md):
+    if task in bench_taches.FAITS: d.mkdir(parents=True); ans = bench_taches.FAITS[task](d)
+    else: ans = fixtures(d)[task]
+    if claude_md:  # chargé comme instructions de projet ; ses imports @fichier sont copiés à côté
+        src = Path(claude_md).expanduser(); t = src.read_text(); (d / "CLAUDE.md").write_text(t)
+        for n in re.findall(r"^@(\S+)\s*$", t, re.M): shutil.copy(src.parent / n, d / n)
+    return ans
+
+
 async def essai(arm, task, rep, a, base):
-    d = base / f"{task}-{arm}-{rep}"; ans = fixtures(d)[task]; mcp = {"mcpServers": {}}
+    d = base / f"{task}-{arm}-{rep}"; ans = prepare(d, task, a.claude_md); mcp = {"mcpServers": {}}
     if arm == "avec":
-        mcp["mcpServers"]["tamtsit"] = {"type": "stdio", "command": str(HOME / ".claude/repl-venv/bin/python"), "args": [str(HOME / ".claude/mcp_tamtsit.py")],
+        mcp["mcpServers"]["tamtsit"] = {"type": "stdio", "command": str(HOME / ".claude/repl-venv/bin/python"), "args": [a.hote],
                                         "env": {"CTX_REPLACE_TRIGGER_BYTES": "12000", "UHX_LOG": str(base / "log.jsonl")}, "alwaysLoad": True}
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "PYTHONPATH", "UHX_", "TAMTSIT_", "MCP_"))}
     env.pop("ANTHROPIC_BASE_URL", None)
-    r = dict(arm=arm, task=task, rep=rep, frais=0, cache_lu=0, sortie=0, cout=0.0, tours=0, s=0.0, outils=Counter()); sid = None; got = []
+    r = dict(arm=arm, task=task, rep=rep, frais=0, cache_lu=0, sortie=0, cout=0.0, tours=0, s=0.0, outils=Counter()); sid = None; got = []; flux = b""
     for q in TASKS[task]:
         cmd = [a.claude, "-p", q, "--model", a.model, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", json.dumps(mcp), "--setting-sources", "project",
-               "--tools", "Read,Grep,Glob,Bash,Edit,Write", "--allowedTools", "Read,Grep,Glob,Bash,Edit,Write,mcp__tamtsit__py_run", "--max-budget-usd", str(a.budget)] + (["--resume", sid] if sid else [])
+               "--tools", "Read,Grep,Glob,Bash,Edit,Write", "--allowedTools", "Read,Grep,Glob,Bash,Edit,Write,mcp__tamtsit__py_run", "--max-budget-usd", str(a.budget)] + (["--effort", a.effort] if a.effort else []) + (["--resume", sid] if sid else [])
         t = time.time(); p = await asyncio.create_subprocess_exec(*cmd, cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, limit=1 << 26)
         try: o, e = await asyncio.wait_for(p.communicate(), 300)
         except asyncio.TimeoutError: p.kill(); r["erreur"] = "delai 300 s"; break
-        r["s"] += time.time() - t; fin = None
+        r["s"] += time.time() - t; fin = None; flux += o
         for l in o.decode().splitlines():
             try: m = json.loads(l)
             except ValueError: continue
@@ -92,25 +104,32 @@ async def essai(arm, task, rep, a, base):
         m = re.findall(r"REPONSE:\s*`*(.+?)`*\s*$", fin.get("result") or "", re.M)
         try: got.append(json.loads(m[-1]))
         except Exception: got.append((fin.get("result") or fin.get("subtype") or "")[-120:])
-    want = ans if task in ("suite", "longue") else [ans]; r["juste"] = got == want
-    if not r["juste"]: r["recu"] = str(got)[:200]; r["attendu"] = str(want)[:200]
+    want = ans if len(TASKS[task]) > 1 else [ans]; r["bonnes"] = f"{sum(x == y for x, y in zip(got, want))}/{len(want)}"; r["juste"] = got == want
+    if task in bench_taches.VERIF:
+        v = bench_taches.VERIF[task](d); r["juste"] = r["juste"] and not v
+        if v: r["verif"] = v
+    if not r["juste"]: r["recu"] = str(got)[:600]; r["attendu"] = str(want)[:600]
+    if a.out and (a.garder or not r["juste"]): f = Path(a.out + (".flux" if a.garder else ".faux")); f.mkdir(exist_ok=True); (f / f"{task}-{arm}-{rep}.jsonl").write_bytes(flux)
     print(arm, task, rep, "OK" if r["juste"] else "FAUX", f"{r['cout']:.3f}$ {r['tours']}t {r['s']:.0f}s", r.get("erreur", r.get("recu", "")), file=sys.stderr, flush=True)
     return r
 
 
 async def main():
     p = argparse.ArgumentParser(); p.add_argument("--reps", type=int, default=3); p.add_argument("--model", default="sonnet"); p.add_argument("--tasks", default=",".join(TASKS)); p.add_argument("--jobs", type=int, default=2); p.add_argument("--arms", default="sans,avec")
-    p.add_argument("--budget", type=float, default=.6); p.add_argument("--claude", default=shutil.which("claude") or "claude"); p.add_argument("--out"); a = p.parse_args()
+    p.add_argument("--budget", type=float, default=.6); p.add_argument("--claude", default=shutil.which("claude") or "claude"); p.add_argument("--out"); p.add_argument("--effort"); p.add_argument("--garder", action="store_true", help="garder le flux de tous les essais (<out>.flux)"); p.add_argument("--hote", default=str(HOME / ".claude/mcp_tamtsit.py"), help="autre version de l'hôte à comparer"); p.add_argument("--claude-md"); a = p.parse_args()
     base = Path(os.path.realpath(tempfile.mkdtemp(prefix="tamtsitab"))); sem = asyncio.Semaphore(a.jobs)
+    if a.claude_md and str(base).startswith("/private/tmp/claude"): sys.exit("--claude-md : Claude Code ignore les CLAUDE.md de son dossier temporaire ; lance avec un autre TMPDIR")
     async def one(*k):
         async with sem: return await essai(*k, a, base)
     try: rs = await asyncio.gather(*[one(arm, t, i) for i in range(a.reps) for t in a.tasks.split(",") for arm in a.arms.split(",")])
     finally:
         shutil.rmtree(base, ignore_errors=True)
         for x in glob.glob(str(HOME / ".claude/projects" / ("*" + re.sub(r"[^A-Za-z0-9]", "-", base.name) + "*"))): shutil.rmtree(x, ignore_errors=True)
-    s = json.dumps({"date": time.strftime("%F %T"), "modele": a.model, "essais": rs}, ensure_ascii=False, indent=1)
+    emp = {n: hashlib.sha256((HOME / ".claude" / n).read_bytes()).hexdigest()[:12] for n in ("rlm_vendor/uhx.py",)} | {"mcp_tamtsit.py": hashlib.sha256(Path(a.hote).read_bytes()).hexdigest()[:12]}
+    if a.claude_md: emp["CLAUDE.md"] = hashlib.sha256(Path(a.claude_md).expanduser().read_bytes()).hexdigest()[:12]
+    s = json.dumps({"date": time.strftime("%F %T"), "modele": a.model, "effort": a.effort, "claude_md": a.claude_md, "empreintes": emp, "essais": rs}, ensure_ascii=False, indent=1)
     if a.out: Path(a.out).write_text(s)
     print(s if not a.out else "ok")
 
 
-asyncio.run(main())
+if __name__ == "__main__": asyncio.run(main())

@@ -1293,5 +1293,195 @@ class Documents(unittest.IsolatedAsyncioTestCase):
                              "c2.exit_code, pymupdf.open(f'{W}/deck.pdf').page_count)", timeout=200, to=240)
             self.assertEqual(r, "(0, ['slide-01.png', 'slide-02.png'], (720, 540), 0, 2)")  # python-pptx default deck is 4:3
 
+LAW = """
+import pymupdf, os, tempfile
+W = tempfile.mkdtemp(prefix='uhx-pass-')
+def pdf(name, pages):
+    d = pymupdf.open()
+    for t in pages:
+        p = d.new_page()
+        if t: p.insert_textbox((50, 50, 550, 800), t, fontsize=11)
+    d.save(f'{W}/{name}'); return f'{W}/{name}'
+filler = 'Texte sans rapport avec la question. ' * 40
+law = pdf('law.pdf', [filler, 'Article 14. Le client peut contester une facture sous trente jours.', filler, None,
+                      "Article 61. Par dérogation à l'article 14, le délai de contestation est de 45 jours au-delà de 10 000 euros."])
+"""
+
+
+class Passages(unittest.IsolatedAsyncioTestCase):
+    """Extracts of documents: right page, nothing hidden (no result, list cut, page without text)."""
+
+    async def test_pages_words_and_limits(self):
+        async with server() as s:
+            await run(s, LAW)
+            r = await run(s, "passages(law, 'CONTESTER délai')")
+            self.assertIn("--- p. 2\n", r)
+            self.assertIn("sous trente jours", r)
+            self.assertIn("CONTESTER 1, délai 1", r)          # "contestation" is not "contester": the count says it
+            self.assertIn("sans texte, donc non cherchées (scan ou image ?) : p. 4", r)
+            r = await run(s, "passages(law, ['contest', 'delai'])")  # start of a word, no accent
+            self.assertIn("contest 2, delai 1", r)
+            self.assertRegex(r, r"(?s)--- p\. 2\n.*--- p\. (4-)?5\n")
+            self.assertNotIn("COUPÉE", r)
+            r = await run(s, "passages(law, 'texte', context=20, limit=2)")
+            self.assertRegex(r, r"2 extraits affichés sur \d\d")
+            self.assertRegex(r, r"LISTE COUPÉE, \d+ extraits non affichés : p\. 1, 3")
+            self.assertNotIn("COUPÉE", await run(s, "passages(law, 'texte', context=20, limit=None)[-400:]"))
+
+    async def test_best_extract_is_kept_when_cut(self):
+        async with server() as s:
+            r = await run(s, "t = ('délai banal\\n' + 'x\\n' * 400) * 20 + 'délai de contestation exceptionnel\\n'\npassages(t, 'délai contestation', limit=1)")
+            self.assertIn("exceptionnel", r)
+            self.assertIn("l. 8", r)
+            self.assertIn("LISTE COUPÉE, 20 extraits", r)
+
+    async def test_result_can_be_looped_over(self):  # seen in real sessions: `for x in passages(...): print(x)`
+        async with server() as s:
+            await run(s, LAW)
+            whole = await run(s, "r = passages(law, 'texte contest', context=20, limit=2)\nr")
+            self.assertEqual(await run(s, "for x in r: print(x)"), whole)  # warnings included
+            self.assertEqual(await run(s, "print('\\n'.join(map(str, r)))"), whole)
+            self.assertIn("COUPÉE", whole)
+
+    async def test_rare_word_beats_common_ones(self):
+        async with server() as s:
+            r = await run(s, "t = ''.join(f'délai de {i} jours pour le registre\\n' + 'x\\n' * 400 for i in range(40)) + 'contester la note\\n' + 'x\\n' * 400\n"
+                             "passages(t, 'délai registre contester', limit=3)")
+            self.assertIn("contester la note", r)
+            r = await run(s, "passages('délai banal ' * 5000 + '\\nfin', 'délai')")
+            self.assertLess(len(r), 11000)  # fits in one output
+            self.assertIn("LISTE COUPÉE", r)
+
+    async def test_no_result_is_said(self):
+        async with server() as s:
+            await run(s, LAW)
+            r = await run(s, "passages(law, 'zèbre')")
+            self.assertIn("aucun résultat dans 5 pages : zèbre 0", r)
+            self.assertIn("p. 4", r)  # the page that could not be searched is named here too
+            self.assertIn("FileNotFoundError", await run(s, "passages('/nope/a.pdf', 'x')"))
+            self.assertIn("ValueError", await run(s, "passages(law, '  ')"))
+
+    async def test_text_traps(self):
+        async with server() as s:
+            r = await run(s, "passages('la contes-\\ntation e\\u0301crite\\net l\\u2019of\\ufb01ce\\nfin', ['contestation', 'écrite', \"l'office\", 'fin'])")
+            self.assertIn("contestation 1, écrite 1, l'office 1, fin 1", r)
+            self.assertIn("l’of\ufb01ce", r)  # the text itself is shown unchanged
+            r = await run(s, "passages('30 jours\\n300 jours\\n130 jours', '30')")
+            self.assertIn("1 occurrences", r)
+            r = await run(s, "passages('délai  de\\npaiement\\nde délai', '\"délai de paiement\"')")
+            self.assertIn("1 occurrences", r)
+            self.assertIn("中文 1", await run(s, "passages('这是中文文本\\n', '中文')"))
+
+    async def test_positions_after_ligatures(self):
+        async with server() as s:
+            r = await run(s, "t = '\\ufb01' * 3000 + '\\n' + 'a ' * 400 + 'CIBLE ici\\n' + 'b ' * 400\npassages(t, 'cible', context=10)")
+            self.assertIn("CIBLE ici", r)
+            self.assertIn("--- l. 2\n", r)
+
+    async def test_pptx_text_table_notes(self):
+        async with server() as s:
+            await run(s, DOC_BUILD + "\ns = p.slides[0]; s.notes_slide.notes_text_frame.text = 'secret des notes'; p.save(f'{W}/deck.pptx')", timeout=60)
+            r = await run(s, "passages(f'{W}/deck.pptx', 'secret DH2300')")
+            self.assertIn("secret 1, DH2300 1", r)
+            self.assertIn("images et graphiques non cherchés", r)
+            self.assertRegex(r, r"--- diapo 1")
+
+    async def test_not_a_document(self):
+        async with server() as s:
+            r = await run(s, "open('b.bin', 'wb').write(b'\\0\\1' * 50); passages('b.bin', 'x')")
+            self.assertIn("not a text, PDF", r)
+            r = await run(s, "_ = open('l.txt', 'wb').write('été chaud\\n'.encode('latin-1')); passages('l.txt', 'chaud')")
+            self.assertIn("2 caractères illisibles", r)
+
+
+FAKE_HTTP = """
+import uhx, json, urllib.parse
+CALLS = []
+PUBMED = '''<?xml version="1.0"?><PubmedArticleSet>
+<PubmedArticle><MedlineCitation><PMID>1</PMID><Article><Journal><JournalIssue><PubDate><MedlineDate>2019 Nov-Dec</MedlineDate></PubDate></JournalIssue><Title>J Sleep</Title></Journal>
+<ArticleTitle>Blue <i>light</i> trial</ArticleTitle><Abstract><AbstractText Label="RESULTS">Latency fell by 8 min.</AbstractText><AbstractText Label="CONCLUSION">Small <b>effect</b>.</AbstractText></Abstract>
+<AuthorList><Author><LastName>Doe</LastName><Initials>J</Initials></Author><Author><CollectiveName>Sleep Group</CollectiveName></Author></AuthorList>
+<PublicationTypeList><PublicationType>Retracted Publication</PublicationType></PublicationTypeList></Article>
+<CommentsCorrectionsList><CommentsCorrections RefType="ErratumIn"><RefSource>x</RefSource></CommentsCorrections></CommentsCorrectionsList></MedlineCitation>
+<PubmedData><ArticleIdList><ArticleId IdType="doi">10.1/a</ArticleId></ArticleIdList><ReferenceList><Reference><ArticleIdList><ArticleId IdType="doi">10.9/other</ArticleId></ArticleIdList></Reference></ReferenceList></PubmedData></PubmedArticle>
+<PubmedArticle><MedlineCitation><PMID>2</PMID><Article><Journal><JournalIssue><PubDate><Year>2024</Year><Month>Feb</Month><Day>28</Day></PubDate></JournalIssue></Journal><ArticleTitle>No abstract</ArticleTitle></Article></MedlineCitation></PubmedArticle>
+</PubmedArticleSet>'''
+ARXIV = '''<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom"><opensearch:totalResults>7</opensearch:totalResults>
+<entry><id>http://arxiv.org/abs/2101.00001v2</id><title>A
+  title</title><published>2021-01-01T00:00:00Z</published><summary>Abstract here.</summary><author><name>A B</name></author><arxiv:comment>This paper has been withdrawn</arxiv:comment></entry></feed>'''
+ERR = '''<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/api/errors#x</id><title>Error</title><summary>malformed query</summary></entry></feed>'''
+CROSS = {'message': {'total-results': 9000, 'items': [{'DOI': '10.2/b', 'title': ['T &amp; <i>U</i>'], 'issued': {'date-parts': [[None]]}, 'abstract': '<jats:p>Text</jats:p>', 'updated-by': [{'type': 'retraction'}]}, {'DOI': '10.2/c'}]}}
+IDS = ['1', '2', '3']
+def fake(url, **p):
+    CALLS.append((url, p))
+    if 'esearch' in url: return json.dumps({'esearchresult': {'count': '42' if IDS else '0', 'idlist': IDS, 'errorlist': {'phrasesnotfound': ['zzqx'], 'fieldsnotfound': []}}}).encode()
+    if 'efetch' in url: return PUBMED.encode()
+    if 'arxiv' in url: return (ERR if 'bad' in p['search_query'] else ARXIV).encode()
+    return json.dumps(CROSS).encode()
+uhx._http = fake
+"""
+
+
+class Literature(unittest.IsolatedAsyncioTestCase):
+    """papers(): what it shows, what it must never hide (total, cut, ignored words, retraction), what it sends. No network."""
+
+    async def test_pubmed(self):
+        async with server() as s:
+            await run(s, FAKE_HTTP)
+            r = await run(s, "p = await papers('blue light zzqx')\np")
+            self.assertIn("PubMed : 2 articles affichés sur 42 trouvés", r)
+            self.assertIn("mots IGNORÉS par PubMed, car introuvables : zzqx", r)
+            self.assertIn("1 notices non reçues", r)
+            self.assertIn("0. Blue light trial (2019) 10.1/a [RÉTRACTÉ, erratum publié]", r)
+            self.assertIn("1. No abstract (2024) https://pubmed.ncbi.nlm.nih.gov/2/ [sans résumé]", r)
+            self.assertNotIn("8 min", r)  # the abstract stays in the variable, and the list says to read it
+            self.assertIn("pas à conclure", r)
+            self.assertEqual(await run(s, "p[0]['abstract']"), "RESULTS: Latency fell by 8 min.\nCONCLUSION: Small effect.")
+            self.assertEqual(await run(s, "p[0]['authors']"), "['Doe J', 'Sleep Group']")
+            self.assertIn("aucun résultat : cela ne prouve pas", await run(s, "IDS.clear(); await papers('x')"))
+
+    async def test_arxiv_and_crossref(self):
+        async with server() as s:
+            await run(s, FAKE_HTTP)
+            r = await run(s, "await papers('interval \"two words\"', 'arxiv')")
+            self.assertIn('all:interval AND all:"two words"', r)
+            self.assertIn("1 articles affichés sur 7", r)
+            self.assertIn("0. A title (2021) 10.48550/arXiv.2101.00001 [RETIRÉ]", r)
+            self.assertIn("pour : ti:graph AND cat:cs.DS]", await run(s, "await papers('ti:graph AND cat:cs.DS', 'arxiv')"))
+            self.assertIn("arXiv: malformed query", await run(s, "await papers('bad', 'arxiv')"))
+            r = await run(s, "await papers('t', 'crossref')")
+            self.assertIn("0. T & U (année ?) 10.2/b [RÉTRACTÉ]", r)
+            self.assertIn("1. (sans titre) (année ?) 10.2/c [sans résumé]", r)
+            self.assertIn("AU MOINS UN des mots", r)
+
+    async def test_only_the_question_is_sent(self):
+        async with server() as s:
+            await run(s, FAKE_HTTP)
+            r = await run(s, "for x in ('pubmed', 'arxiv', 'crossref'): await papers('q', x)\nsorted({k for _, p in CALLS for k in p})")
+            self.assertEqual(r, "['db', 'id', 'max_results', 'query.bibliographic', 'retmax', 'retmode', 'rows', 'search_query', 'select', 'sort', 'sortBy', 'term']")
+            self.assertIn("unknown source", await run(s, "await papers('q', 'scholar')"))
+            self.assertIn("empty question", await run(s, "await papers(' ')"))
+
+    async def test_result_survives_a_restart(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-test-")
+        try:
+            async with server(cwd) as s:
+                await run(s, FAKE_HTTP)
+                await run(s, "p = await papers('q')")
+                await asyncio.sleep(1.5)
+            async with server(cwd) as s:
+                self.assertIn("('Papers', 42, 'No abstract')", await run(s, "type(p).__name__, p.total, p[1]['title']"))
+        finally:
+            cleanup_state(cwd)
+
+    async def test_http_errors_are_raised(self):
+        async with server() as s:
+            r = await run(s, "import uhx, urllib.request, urllib.error, io, email.message\nN = []\n"
+                             "def boom(u, timeout): N.append(1); raise urllib.error.HTTPError(u, 400, 'x', email.message.Message(), io.BytesIO(b'<p>bad term</p>'))\n"
+                             "keep = urllib.request.urlopen; urllib.request.urlopen = boom\n"
+                             "try: await papers('q', 'crossref')\nexcept RuntimeError as e: print(e, len(N))\nfinally: urllib.request.urlopen = keep")
+            self.assertIn("api.crossref.org: HTTP 400 bad term 1", r)
+
+
 if __name__ == "__main__":
     unittest.main()

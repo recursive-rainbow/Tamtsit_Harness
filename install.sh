@@ -38,7 +38,7 @@ ok "$("$PY314" --version), uv $(uv --version | awk '{print $2}')"
 
 step "2. Fichiers du serveur dans ~/.claude"
 mkdir -p "$CL/hooks" "$CL/tests"
-for f in mcp_tamtsit.py rlm_vendor hooks/prefer_py_run.py tests/test_tamtsit.py tests/bench_tokens.py tests/bench_tamtsit.py tests/bench_ab.py; do
+for f in mcp_tamtsit.py rlm_vendor hooks/prefer_py_run.py tests/test_tamtsit.py tests/bench_tokens.py tests/bench_tamtsit.py tests/bench_ab.py tests/bench_taches.py; do
   if [ -e "$CL/$f" ] && ! diff -rq -x __pycache__ "$KIT/payload/claude/$f" "$CL/$f" >/dev/null 2>&1; then
     mv "$CL/$f" "$CL/$f.bak-$STAMP"; echo "  ancienne version gardée: $f.bak-$STAMP"
   fi

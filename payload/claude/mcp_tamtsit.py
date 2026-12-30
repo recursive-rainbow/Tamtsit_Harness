@@ -94,7 +94,7 @@ import asyncio
 import os as _uhx_os
 import rlm as _uhx_rlm
 bash = _uhx_rlm.bash
-from uhx import run_cmd, spawn_cmd, cg, state, save, load, delete, reset, last_output, view, edit, wait
+from uhx import run_cmd, spawn_cmd, cg, state, save, load, delete, reset, last_output, view, edit, wait, passages, papers
 """
 
 BASH_MAGIC = re.compile(r"\A(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*%%bash\b([^\r\n]*)(?:\r?\n|\Z)")

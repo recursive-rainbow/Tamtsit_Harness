@@ -83,8 +83,10 @@ flowchart TB
 | `state()`, `delete()`, `reset()` | Liste, supprime ou vide les variables |
 | `save()`, `load()` | Snapshot manuel |
 | `await cg(question)` | Recherche dans le code, si CodeGraph est installé |
+| `passages(doc, mots)` | Extraits d'un PDF, PPTX, DOCX, EPUB ou texte autour des mots donnés, avec la page |
+| `await papers(question, source)` | Recherche d'articles dans PubMed, arXiv ou Crossref ; les résumés restent en variable |
 
-Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash` exécute toute la cellule comme un script shell. `pymupdf`, `pymupdf4llm` et `python-pptx` sont installés pour lire et créer des PDF et des PPTX.
+Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash` exécute toute la cellule comme un script shell. `pymupdf`, `pymupdf4llm` et `python-pptx` sont installés pour lire et créer des PDF et des PPTX. `passages()` et `papers()` ne sont pas annoncées à Claude au démarrage : nommez-les pour qu'il s'en serve. `papers()` envoie seulement les mots cherchés au service choisi.
 
 ## Fiabilité
 
@@ -92,7 +94,7 @@ Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash`
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
 - **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **101 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **115 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
@@ -106,7 +108,7 @@ Mesures sur un Mac Apple Silicon avec 8 Go de mémoire :
 | 40 commandes en parallèle | environ 200 ms |
 | Snapshot de 142 Mo | environ 1 s |
 
-L'économie de tokens dépend de l'usage. Mesurée avec Claude Sonnet sur des tâches à réponse vérifiable (`tests/bench_ab.py`), elle est d'environ 15 à 19 % sur une session de 10 questions enchaînées, et à peu près nulle sur une tâche courte isolée (de -4 % à +13 % de coût). `tests/bench_tamtsit.py` mesure l'exactitude et l'endurance.
+L'économie de tokens dépend de l'usage. Mesurée avec Claude Sonnet sur des tâches à réponse vérifiable (`tests/bench_ab.py`), elle est d'environ 15 à 19 % sur une session de 10 questions enchaînées, et à peu près nulle sur une tâche courte isolée (de -4 % à +13 % de coût). Avec Claude Opus 5.6, la même session de 10 questions a coûté 17 % de plus avec Tamtsit, sans différence de justesse. `tests/bench_tamtsit.py` mesure l'exactitude et l'endurance.
 
 ## Installation
 

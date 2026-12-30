@@ -7,13 +7,16 @@ helpers built on rlm's own snapshot/variables code.
 from __future__ import annotations
 
 import asyncio
+import bisect
 import builtins
 import dataclasses
 import gc
+import html
 import inspect
 import io
 import os
 import json
+import math
 import pickle
 import re
 import shlex
@@ -24,8 +27,13 @@ import tempfile
 import threading
 import time
 import types
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 import warnings
 from pathlib import Path
+from xml.etree import ElementTree
 
 import dill
 from rlm import repl as _repl
@@ -33,7 +41,7 @@ from rlm import variables as _variables
 from rlm.bash import BashHandle as _BashHandle
 from rlm.bash import bash as _bash
 
-__all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait"]
+__all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait", "passages", "papers"]
 
 # This process has read them at start: they are not for the commands it runs, where `uhx` and `rlm` would hide a project's own.
 os.environ.pop("MallocLargeCache", None)
@@ -867,6 +875,302 @@ async def _run_codes_checked(codes, ns):
 
 
 _repl._run_codes = _run_codes_checked
+
+
+# ---- documents: extracts that contain given words ----
+_PLAIN = str.maketrans({"’": "'", "‘": "'", "‐": "-", "‑": "-"})
+
+
+def _fold(text: str) -> tuple[str, list[int] | None]:
+    """Without accents nor capitals, and the position of each character in `text` (None: the same)."""
+    text = text.translate(_PLAIN)
+    table = {}
+    for c in set(text):
+        if not c.isascii():
+            table[ord(c)] = "".join(x for x in unicodedata.normalize("NFKD", c) if not unicodedata.combining(x)).lower()
+        elif c.isupper():
+            table[ord(c)] = c.lower()
+    folded = text.translate(table)
+    if all(len(v) == 1 for v in table.values()):
+        return folded, None
+    return folded, [i for i, c in enumerate(text) for _ in table.get(ord(c), c)]
+
+
+def _word_pattern(word: str) -> re.Pattern:
+    """Start of a word, whatever the line breaks and hyphenation: "contest" finds "contes-\ntation"."""
+    parts = _fold(word)[0].split()
+    body = r"\s+".join("(?:-\n|\xad\n?)?".join(map(re.escape, p)) for p in parts)
+    first, last = parts[0][0], parts[-1][-1]
+    return re.compile((r"(?<!\w)" if first.isascii() and first.isalnum() else "") + body + (r"(?!\d)" if last.isdigit() else ""))
+
+
+def _pptx_pages(path: str) -> tuple[list[str], bool]:
+    import pptx
+    skipped = False
+
+    def texts(shapes):
+        nonlocal skipped
+        for s in shapes:
+            if s.shape_type == 6:  # group
+                yield from texts(s.shapes)
+            elif s.has_text_frame:
+                yield s.text_frame.text
+            elif getattr(s, "has_table", False) and s.has_table:
+                yield from (" | ".join(c.text for c in row.cells) for row in s.table.rows)
+            else:
+                skipped = True
+    pages = []
+    for slide in pptx.Presentation(path).slides:
+        t = list(texts(slide.shapes))
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
+            t.append("Notes : " + slide.notes_slide.notes_text_frame.text)
+        pages.append("\n".join(t))
+    return pages, skipped
+
+
+def _doc_pages(doc) -> tuple[list[str], str, list[str]]:
+    """Texts, what each one is ("p." page, "diapo" slide, "l." line), warnings."""
+    if hasattr(doc, "page_count") and hasattr(doc, "load_page"):
+        return [p.get_text() for p in doc], "p.", []
+    if isinstance(doc, str) and ("\n" in doc or len(doc) > 1000):
+        return doc.splitlines(), "l.", []
+    path = Path(doc).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} (a text to search instead of a path needs at least one line break)")
+    kind = path.suffix.lower()
+    if kind == ".pptx":
+        pages, skipped = _pptx_pages(str(path))
+        return pages, "diapo", ["images et graphiques non cherchés"] if skipped else []
+    if kind in (".pdf", ".docx", ".epub", ".xps"):
+        import pymupdf
+        with pymupdf.open(path) as d:
+            if d.needs_pass:
+                raise ValueError(f"{path}: password needed")
+            return [p.get_text() for p in d], "p.", ["pages calculées ici, pas celles du fichier d'origine"] if kind in (".docx", ".epub") else []
+    data = path.read_bytes()
+    if b"\0" in data[:8192]:
+        raise ValueError(f"{path}: not a text, PDF, PPTX, DOCX or EPUB file")
+    text = data.decode("utf-8", "replace")
+    return text.splitlines(), "l.", [f"{text.count(chr(0xFFFD))} caractères illisibles (pas de l'UTF-8)"] if "\ufffd" in text else []
+
+
+def _ranges(numbers) -> str:
+    out: list[list[int]] = []
+    for n in sorted(set(numbers)):
+        if out and n == out[-1][1] + 1:
+            out[-1][1] = n
+        else:
+            out.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
+
+
+class Pieces(list):
+    """Header, extracts, warnings: shown as one text, and complete too when a cell loops over it."""
+
+    def __repr__(self) -> str:
+        return "\n".join(self)
+
+
+def passages(doc, words, context: int = 250, limit: int | None = 8) -> Pieces:
+    """Extracts of a document (path, pymupdf document or text) around words, with their page (line for a text).
+
+    words: a string (each word is searched, "quoted words" as a phrase) or a list of words and phrases. Accents, capitals and word
+    endings are ignored. The extracts with the most words, rare ones first, are chosen; they are shown in the document's order.
+    """
+    if isinstance(words, str):
+        terms = [a or b for a, b in re.findall(r'"([^"]+)"|([^\s"]+)', words)]
+        terms = [t for t in terms if len(t) > 2 or not t.isascii() or not t.isalpha()] or terms
+    else:
+        terms = list(words)
+    terms = list(dict.fromkeys(t.strip() for t in terms if re.search(r"\w", t)))
+    if not terms:
+        raise ValueError("no word to search")
+    pages, unit, notes = _doc_pages(doc)
+    starts, size = [], 0
+    for p in pages:
+        starts.append(size)
+        size += len(p) + 1
+    text = "\n".join(pages)
+    folded, where = _fold(text)
+    if unit != "l." and (empty := [i for i, p in enumerate(pages, 1) if not p.strip()]):
+        notes.append(f"sans texte, donc non cherchées (scan ou image ?) : {unit} {_ranges(empty)}")
+    hits = []
+    for t in terms:
+        for m in _word_pattern(t).finditer(folded):
+            hits.append((where[m.start()], where[m.end() - 1] + 1, t) if where else (m.start(), m.end(), t))
+    hits.sort()
+    number = {t: sum(h[2] == t for h in hits) for t in terms}
+    counts = ", ".join(f"{t} {n}" for t, n in number.items())
+    whole = f"{len(pages)} {'lignes' if unit == 'l.' else 'diapos' if unit == 'diapo' else 'pages'}"
+    notes = "".join(f"[{n}]\n" for n in notes)
+    if not hits:
+        return Pieces([f"[aucun résultat dans {whole} : {counts}. Essaie d'autres mots : le texte peut dire la même chose autrement]\n{notes}"])
+    blocks = []  # [start, end, words found, first and last position of a word: they give the page]
+    for a, b, t in hits:
+        if blocks and a - context <= blocks[-1][1] and b - blocks[-1][0] <= 3 * context:
+            blocks[-1][1] = max(blocks[-1][1], b + context)
+            blocks[-1][2].add(t)
+            blocks[-1][4] = b - 1
+        else:
+            blocks.append([max(0, a - context), b + context, {t}, a, b - 1])
+    page = lambda pos: bisect.bisect_right(starts, pos)
+    best = sorted(range(len(blocks)), key=lambda i: (-sum(math.log(1 + len(hits) / number[t]) for t in blocks[i][2]), i))
+    shown = sorted(best[:limit])
+    out = [f"[{len(hits)} occurrences dans {whole} : {counts}. {len(shown)} extraits affichés sur {len(blocks)}]\n{notes}"]
+    for i in shown:
+        a, b, _, first, last = blocks[i]
+        b = min(b, len(text))
+        while a and not text[a - 1].isspace():
+            a -= 1
+        while b < len(text) and not text[b].isspace():
+            b += 1
+        p, q = page(first), page(last)
+        body = re.sub(r"\n\s*\n+", "\n", text[a:b].strip())
+        out.append(f"--- {unit} {p if p == q else f'{p}-{q}'}\n{'… ' if a else ''}{body}{' …' if b < len(text) else ''}\n")
+    if left := [i for i in range(len(blocks)) if i not in set(shown)]:
+        out.append(f"[LISTE COUPÉE, {len(left)} extraits non affichés : {unit} {_ranges(page(blocks[i][3]) for i in left)} ; tous : limit=None]")
+    out.append("[extraits seulement : une exception ou une définition peut être ailleurs, avec d'autres mots. Pour résumer le document, le lire en entier, par sections]")
+    return Pieces(out)
+
+
+# ---- literature: PubMed, arXiv, Crossref ----
+# Requests carry the question only: no e-mail, no name, no identifier. Pauses: the limits these services publish for anonymous use.
+_PAUSE = {"eutils.ncbi.nlm.nih.gov": 0.4, "export.arxiv.org": 3.0, "api.crossref.org": 1.1}
+_last_call: dict[str, float] = {}
+_http_lock = threading.Lock()
+_ATOM = {"a": "http://www.w3.org/2005/Atom", "o": "http://a9.com/-/spec/opensearch/1.1/", "x": "http://arxiv.org/schemas/atom"}
+
+
+def _http(url: str, **params) -> bytes:
+    host = urllib.parse.urlsplit(url).netloc
+    full = f"{url}?{urllib.parse.urlencode(params)}"
+    with _http_lock:
+        for attempt in (1, 2):
+            time.sleep(max(0.0, _last_call.get(host, 0) + _PAUSE[host] - time.monotonic()))
+            try:
+                with urllib.request.urlopen(full, timeout=40) as r:
+                    return r.read()
+            except urllib.error.HTTPError as e:
+                if attempt == 2 or e.code not in (429, 500, 502, 503, 504):
+                    detail = " ".join(re.sub(r"<[^>]+>", " ", e.read(2000).decode("utf-8", "replace")).split())[:300]
+                    raise RuntimeError(f"{host}: HTTP {e.code} {detail}") from None
+                wait_s = e.headers.get("Retry-After", "")
+                time.sleep(min(int(wait_s), 15) if wait_s.isdigit() else 4)
+            except (urllib.error.URLError, TimeoutError) as e:
+                raise RuntimeError(f"{host}: {getattr(e, 'reason', e)}") from None
+            finally:
+                _last_call[host] = time.monotonic()
+
+
+class Papers(list):
+    """Results of papers(): a list of dicts (title, year, authors, journal, doi, url, abstract, notice); .total, .notes."""
+
+    def __init__(self, items=(), source="", query="", total=0, notes=()):
+        super().__init__(items)
+        self.source, self.query, self.total, self.notes = source, query, total, list(notes)
+
+    def __reduce__(self):
+        return Papers, (list(self), self.source, self.query, self.total, self.notes)
+
+    def __repr__(self) -> str:
+        out = [f"[{self.source} : {len(self)} articles affichés sur {self.total} trouvés pour : {self.query}]"] + [f"[{n}]" for n in self.notes]
+        if not self.total:
+            return "\n".join(out + ["[aucun résultat : cela ne prouve pas qu'il n'existe rien. Essaie d'autres mots ou une autre source]"])
+        for i, p in enumerate(self):
+            flags = "".join(f" [{x}]" for x in ([p["notice"]] if p["notice"] else []) + ([] if p["abstract"] else ["sans résumé"]))
+            out.append(f"{i}. {p['title']} ({p['year'] or 'année ?'}) {p['doi'] or p['url']}{flags}")
+        return "\n".join(out + ["[un titre sert à trier, pas à conclure : lire [i]['abstract'] de chaque article retenu, et le texte pour un chiffre ou un point "
+                                "contesté ; chercher aussi les résultats contraires]"])
+
+
+def _clean(text) -> str:
+    return " ".join(html.unescape(text or "").split())
+
+
+def _flat(node) -> str:
+    return "" if node is None else " ".join("".join(node.itertext()).split())
+
+
+def _pubmed(question: str, n: int) -> Papers:
+    base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+    found = json.loads(_http(base + "esearch.fcgi", db="pubmed", retmode="json", sort="relevance", retmax=n, term=question), strict=False)["esearchresult"]
+    if "ERROR" in found:
+        raise RuntimeError(f"PubMed: {found['ERROR']}")
+    notes, bad = [], found.get("errorlist") or {}
+    if missing := (bad.get("phrasesnotfound") or []) + (bad.get("fieldsnotfound") or []):
+        notes.append(f"mots IGNORÉS par PubMed, car introuvables : {', '.join(missing)}")
+    if warn := (found.get("warninglist") or {}).get("outputmessages"):
+        notes.append(" ; ".join(warn))
+    ids, items = found.get("idlist") or [], []
+    if ids:
+        root = ElementTree.fromstring(_http(base + "efetch.fcgi", db="pubmed", retmode="xml", id=",".join(ids)))
+        for a in root:
+            pmid = a.findtext(".//PMID")
+            if not pmid or a.tag not in ("PubmedArticle", "PubmedBookArticle"):
+                continue
+            art = a.find(".//Article") if a.tag == "PubmedArticle" else a.find(".//BookDocument")
+            abstract = "\n".join(f"{x.get('Label')}: {_flat(x)}" if x.get("Label") else _flat(x) for x in art.findall("./Abstract/AbstractText"))
+            date = art.find(".//JournalIssue/PubDate" if a.tag == "PubmedArticle" else ".//PubDate")
+            year = None if date is None else re.search(r"(?:1[89]|20)\d\d", date.findtext("Year") or date.findtext("MedlineDate") or "")
+            kinds = {_flat(x) for x in art.iter("PublicationType")}
+            refs = {x.get("RefType") for x in a.iter("CommentsCorrections")}
+            flags = [t for t, yes in (("RÉTRACTÉ", "Retracted Publication" in kinds or "RetractionIn" in refs), ("avis d'inquiétude publié", "ExpressionOfConcernIn" in refs),
+                                      ("erratum publié", "ErratumIn" in refs), ("protocole", "Clinical Trial Protocol" in kinds)) if yes]
+            doi = next((_flat(x) for x in a.findall("./PubmedData/ArticleIdList/ArticleId") + a.findall("./PubmedBookData/ArticleIdList/ArticleId") if x.get("IdType") == "doi"), None)
+            items.append(dict(title=_flat(art.find("ArticleTitle")) or _flat(art.find(".//BookTitle")) or "(sans titre)", year=int(year[0]) if year else None,
+                              authors=[" ".join(filter(None, (x.findtext("LastName"), x.findtext("Initials")))) or _flat(x.find("CollectiveName")) for x in art.findall("./AuthorList/Author")],
+                              journal=_flat(art.find("./Journal/Title")) or None, doi=doi, url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/", abstract=abstract, notice=", ".join(flags)))
+        if len(items) < len(ids):
+            notes.append(f"{len(ids) - len(items)} notices non reçues de PubMed")
+    return Papers(items, "PubMed", question, int(found["count"]), notes)
+
+
+def _arxiv(question: str, n: int) -> Papers:
+    query = question
+    if not re.search(r"\b(?:ti|au|abs|co|jr|cat|rn|id|all):|\b(?:AND|OR|ANDNOT)\b", question):
+        query = " AND ".join(f"all:{w}" for w in re.findall(r'"[^"]+"|[^\s"]+', question))
+    root = ElementTree.fromstring(_http("https://export.arxiv.org/api/query", search_query=query, max_results=n, sortBy="relevance"))
+    items = []
+    for e in root.findall("a:entry", _ATOM):
+        url = e.findtext("a:id", "", _ATOM)
+        if "/api/errors" in url:
+            raise RuntimeError(f"arXiv: {_flat(e.find('a:summary', _ATOM))}")
+        ident = re.sub(r"v\d+$", "", url.split("/abs/")[-1])
+        comment = e.findtext("x:comment", "", _ATOM)
+        items.append(dict(title=_flat(e.find("a:title", _ATOM)), year=int(e.findtext("a:published", "0", _ATOM)[:4]) or None,
+                          authors=[_flat(x) for x in e.findall("a:author/a:name", _ATOM)], journal=e.findtext("x:journal_ref", None, _ATOM),
+                          doi=e.findtext("x:doi", None, _ATOM) or f"10.48550/arXiv.{ident}", url=url, abstract=_flat(e.find("a:summary", _ATOM)),
+                          notice="RETIRÉ" if re.search(r"(?i)\bwithdrawn\b", comment) else ""))
+    return Papers(items, "arXiv", query, int(root.findtext("o:totalResults", "0", _ATOM)), ["prépublications, souvent sans relecture par des pairs"] if items else [])
+
+
+def _crossref(question: str, n: int) -> Papers:
+    got = json.loads(_http("https://api.crossref.org/works", **{"query.bibliographic": question, "rows": n,
+                           "select": "DOI,title,issued,abstract,author,container-title,type,updated-by,URL"}))["message"]
+    items = []
+    for w in got["items"]:
+        year = ((w.get("issued") or {}).get("date-parts") or [[None]])[0]
+        updates = {x.get("type", "") for x in w.get("updated-by") or []}
+        flags = [t for t, yes in (("RÉTRACTÉ", updates & {"retraction", "removal", "withdrawal"}), ("avis d'inquiétude publié", "expression_of_concern" in updates),
+                                  ("erratum publié", updates & {"erratum", "correction", "corrigendum"})) if yes]
+        items.append(dict(title=_clean(re.sub(r"<[^>]+>", "", " ".join(w.get("title") or []))) or "(sans titre)", year=year[0] if year else None,
+                          authors=[" ".join(filter(None, (a.get("family") or a.get("name"), a.get("given")))) for a in w.get("author") or []],
+                          journal=_clean(" ".join(w.get("container-title") or [])) or None, doi=w["DOI"], url=w.get("URL"),
+                          abstract=_clean(re.sub(r"<[^>]+>", " ", w.get("abstract") or "")), notice=", ".join(flags)))
+    return Papers(items, "Crossref", question, got["total-results"], ["total : articles qui ont AU MOINS UN des mots ; résumés souvent absents"] if items else [])
+
+
+async def papers(question: str, source: str = "pubmed", n: int = 15) -> Papers:
+    """Search the literature: shows titles, years, DOI and the total; the abstracts stay in the result (`p[0]["abstract"]`).
+
+    source: "pubmed" (English keywords or PubMed syntax), "arxiv" (all words, or arXiv syntax) or "crossref" (any word, all fields of science).
+    """
+    search = {"pubmed": _pubmed, "arxiv": _arxiv, "crossref": _crossref}.get(source.lower())
+    if not search:
+        raise ValueError(f"unknown source {source!r}: pubmed, arxiv or crossref")
+    if not question.strip():
+        raise ValueError("empty question")
+    return await asyncio.to_thread(search, question.strip(), max(1, min(int(n), 100)))
 
 
 # ---- activity journal: what a cell really did (bash, files), read by the host after each cell ----
