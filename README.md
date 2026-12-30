@@ -92,7 +92,7 @@ Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash`
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
 - **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **71 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **101 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
@@ -159,7 +159,7 @@ Un appel dure 130 secondes par défaut ; Claude peut demander jusqu'à 30 minute
 
 - Les cellules s'exécutent l'une après l'autre dans une session.
 - Les snapshots ignorent les valeurs de plus de 16 Mio et ce qui ne peut pas être sérialisé (connexions, générateurs…).
-- Un état de plus de 12 heures n'est plus restauré à la reprise d'une session.
+- À la reprise d'une session, un état de plus de 7 jours n'est plus restauré (12 heures si le client ne donne pas d'identifiant de session).
 - La mémoire des commandes lancées avec `bash()` n'est pas surveillée.
 
 ## Organisation du dépôt
