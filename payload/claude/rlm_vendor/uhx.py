@@ -10,14 +10,17 @@ import asyncio
 import builtins
 import dataclasses
 import gc
+import inspect
 import io
 import os
 import json
 import pickle
 import re
 import shlex
+import shutil
 import stat
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -32,7 +35,13 @@ from rlm.bash import bash as _bash
 
 __all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait"]
 
-os.environ.pop("MallocLargeCache", None)  # read by malloc at start: for this process only, not for bash commands
+# This process has read them at start: they are not for the commands it runs, where `uhx` and `rlm` would hide a project's own.
+os.environ.pop("MallocLargeCache", None)
+_python_path = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(Path(__file__).parent)]
+if _python_path:
+    os.environ["PYTHONPATH"] = os.pathsep.join(_python_path)
+else:
+    os.environ.pop("PYTHONPATH", None)
 
 _STATE_DIR = Path(os.environ.get("UHX_STATE_DIR") or Path.home() / ".claude" / "state")
 
@@ -288,6 +297,7 @@ def _snapshot_state(ns, *args, **kwargs):
 
 
 _ENV_AT_START = dict(os.environ)
+_PATH_AT_START = list(sys.path)
 
 
 def _never_saved(ns: dict) -> list[str]:
@@ -302,7 +312,8 @@ def _save_extra(path: Path, ns: dict) -> None:
     try:
         env = sorted(k for k in {*os.environ, *_ENV_AT_START} if os.environ.get(k) != _ENV_AT_START.get(k))
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"cwd": os.getcwd(), "env": env, "unsaved": _never_saved(ns)}))
+        tmp.write_text(json.dumps({"cwd": os.getcwd(), "env": env, "unsaved": _never_saved(ns),
+                                   "path": [[i, p] for i, p in enumerate(sys.path) if p not in _PATH_AT_START]}))
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except OSError:
@@ -380,15 +391,58 @@ async def _cg_sync(root: Path) -> bool:
     return False
 
 
-async def cg(query: str, cwd: str | None = None, timeout: float = 30.0) -> str:
-    """CodeGraph `explore` text for `query` (empty-handed message if no .codegraph/ index)."""
+_CG_FILE = re.compile(r"^\*\*`([^`\n]*[./][^`\n]*)`\*\* — ", re.M)
+
+
+async def cg(query: str, cwd: str | None = None, timeout: float = 30.0, within: str | None = None, limit: int | None = 9000) -> str:
+    """CodeGraph `explore` text for `query`: only the files under `within` (relative to the index) if given, and whole
+    files up to `limit` characters (None: everything). Empty-handed message if no .codegraph/ index."""
     root = _codegraph_root(cwd)
     if root is None:
         return "[no .codegraph/ index found in current or parent directories]"
     # explore never syncs by itself, and no MCP daemon watches the files any more
     stale = "" if await _cg_sync(root) else "[index not synced: results may be stale]\n"
     res = await run_cmd(f"codegraph explore {shlex.quote(query)}", timeout=timeout, cwd=str(root))
-    return stale + (res.stdout if res.ok else f"[codegraph error rc={res.returncode}]\n{res.tail(40)}")
+    if not res.ok:
+        return f"{stale}[codegraph error rc={res.returncode}]\n{res.tail(40)}"
+    text, marks = res.stdout, list(_CG_FILE.finditer(res.stdout))
+    if not marks:
+        return f"{stale}[index: {root}]\n{text}"
+    end = text.find("\n**Not shown above", marks[-1].start())
+    ends = [m.start() for m in marks[1:]] + [end if end >= 0 else len(text)]
+    files = [(m[1], text[m.start():stop].rstrip() + "\n") for m, stop in zip(marks, ends)]
+    head, tail = text[:marks[0].start()], text[ends[-1]:]
+    if within:
+        prefix = os.path.normpath(os.path.relpath(within, root) if os.path.isabs(within) else within)
+        files = [(p, body) for p, body in files if p == prefix or p.startswith(prefix + "/")]
+        head, tail = "", ""
+        if not files:
+            return f"{stale}[index: {root}; no file of the answer is under {prefix}: {', '.join(m[1] for m in marks)}]"
+    folders = dict.fromkeys(os.path.dirname(p) or "." for p, _ in files)
+    out, left = [f"{stale}[index: {root}; code of: {', '.join(folders)}]\n{head}"], []
+    room = float("inf") if limit is None else limit - len(out[0])
+    for i, (p, body) in enumerate(files):
+        if len(body) > room and (i or len(files) > 1 and room < 2000):
+            left.append(p)
+            continue
+        if len(body) > room:  # the best match alone is too long: its beginning
+            body = body[:body.rfind("\n", 0, int(room))] + f"\n[{p}: cut here, the rest with view()]\n"
+        out.append(body)
+        room -= len(body)
+    if left:
+        out.append(f"[not shown: {', '.join(left)}; one of them: cg(query, within=path), all: limit=None]\n")
+    elif len(tail) <= room:
+        out.append(tail)
+    return "\n".join(out)
+
+
+# Values that follow a secret's name, and keys known by their prefix. The host has the same rule for the titles of its journal.
+_SECRET = re.compile(r"""(?i)((?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key)\w*["']?(?:\s*[=:]\s*|(?<=password)\s+|(?<=token)\s+(?=\S{20}))["']?"""
+                     r"""|bearer\s+|authorization:\s*(?:basic\s+)?)(?!bearer\b)([^\s"'&;|]{6,})|\b(?:sk|pk|rk)-[\w-]{16,}|\bgh[pousr]_\w{16,}|\bAKIA\w{12,}|\beyJ[\w-]{16,}\.[\w.-]+""")
+
+
+def _masked(text: str) -> str:
+    return _SECRET.sub(lambda m: f"{m[1] or ''}***", text)
 
 
 def state() -> str:
@@ -398,7 +452,8 @@ def state() -> str:
     for row in rows:
         extra = row.get("value") or (f"len={row['len']} {row.get('unit', '')}".strip() if "len" in row else "") or (
             f"shape={row['shape']}" if "shape" in row else "") or row.get("signature", "")
-        lines.append(f"- {row['name']}: {row['type']} {extra}".rstrip())
+        shown = _masked(f"{row['name']}={extra}")[len(row["name"]) + 1:] if row.get("value") else extra
+        lines.append(f"- {row['name']}: {row['type']} {shown}".rstrip())
     return "\n".join(lines) or "No user variables yet."
 
 
@@ -492,24 +547,73 @@ async def wait(*handles, timeout: float = 110.0, tail: int = 20) -> str:
     return "\n".join(blocks)
 
 
-def view(path: str, start: int = 1, n: int = 80) -> str:
+def view(path: str, start: int = 1, n: int = 80, encoding: str = "utf-8") -> str:
     """Lines start..start+n-1 of a text file, numbered like Read (`<n>\\t<line>`)."""
-    lines = _lines(Path(path).expanduser().read_text(encoding="utf-8", errors="replace", newline=""))
+    data = Path(path).expanduser().read_bytes()
+    try:
+        text, bad = data.decode(encoding), ""
+    except UnicodeDecodeError as exc:
+        text, bad = data.decode(encoding, "replace"), f"\n[{_not_encoded(data, exc)}: shown with \\ufffd, try encoding='latin-1']"
+    lines = _lines(text)
     start = max(start, 1)
     end = min(len(lines), start - 1 + n)
     body = "\n".join(f"{i}\t{lines[i - 1]}" for i in range(start, end + 1))
-    return body + (f"\n[... {len(lines) - end} more lines]" if end < len(lines) else "")
+    return body + (f"\n[... {len(lines) - end} more lines]" if end < len(lines) else "") + bad
 
 
-def edit(path: str, old: str, new: str, count: int = 1) -> str:
+def _not_encoded(data: bytes, exc: UnicodeDecodeError) -> str:
+    return f"not valid {exc.encoding} (line {data.count(b'\n', 0, exc.start) + 1})"
+
+
+def _why_not_found(text: str, old: str) -> str:
+    if "\r\n" in text and "\n" in old and old.replace("\r\n", "\n").replace("\n", "\r\n") in text:
+        return "; the file has CRLF line ends: write \\r\\n in `old` and `new`"
+    wanted = [" ".join(line.split()) for line in old.strip().split("\n")]
+    lines = [" ".join(line.split()) for line in text.split("\n")]
+    same = [i + 1 for i in range(len(lines) - len(wanted) + 1) if lines[i:i + len(wanted)] == wanted] if any(wanted) else []
+    if same:
+        return f"; same text with other whitespace at line {', '.join(map(str, same[:5]))}: view() shows it"
+    first = next((w for w in wanted if w), "")
+    near = [i + 1 for i, line in enumerate(lines) if first and first in line]
+    return f"; its first line alone is at line {', '.join(map(str, near[:5]))}" if near else ""
+
+
+def edit(path: str, old: str, new: str, count: int = 1, encoding: str = "utf-8") -> str:
     """Replace `old` by `new`; refuses (file untouched) unless `old` occurs exactly `count` times."""
     p = Path(path).expanduser()
-    text = p.read_text(encoding="utf-8", newline="")
+    data = p.read_bytes()
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{p}: {_not_encoded(data, exc)}; file unchanged, give its encoding=, for example 'latin-1'") from None
     found = text.count(old) if old else 0
     if found != count:
-        raise ValueError(f"{p}: expected {count} occurrence(s) of `old`, found {found}; file unchanged")
-    p.write_text(text.replace(old, new), encoding="utf-8", newline="")
+        where, at = [], text.find(old) if old else -1
+        while at >= 0 and len(where) < 10:
+            where.append(str(text.count("\n", 0, at) + 1))
+            at = text.find(old, at + len(old))
+        why = f" (lines {', '.join(where)}{', ...' if found > 10 else ''})" if where else _why_not_found(text, old)
+        raise ValueError(f"{p}: expected {count} occurrence(s) of `old`, found {found}{why}; file unchanged")
+    _replace_file(p, text.replace(old, new).encode(encoding))
     return f"{p}: {count} replacement(s)"
+
+
+def _replace_file(path: Path, data: bytes) -> None:
+    """Write it whole or not at all; a link stays a link. A file with several names is written in place, to keep them one."""
+    path = path.resolve()
+    if path.stat().st_nlink > 1 or not os.access(path.parent, os.W_OK):
+        path.write_bytes(data)
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        shutil.copystat(path, tmp)
+        os.utime(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 # ---- floods of small prints: grouped, or each write costs a protocol frame on both sides ----
@@ -629,6 +733,84 @@ _result_repr = _BashResult.__repr__
 _stdout, _stderr = sys.stdout, sys.stderr
 
 
+_init_handle = _BashHandle.__init__
+
+
+def _init_checked(self, *args, **kwargs):
+    try:
+        os.getcwd()
+    except FileNotFoundError:
+        raise FileNotFoundError("bash(): the current folder no longer exists: os.chdir() to another one") from None
+    _init_handle(self, *args, **kwargs)
+
+
+_BashHandle.__init__ = _init_checked
+
+# A task that fails while nobody awaits it says so only when it is collected, which a variable prevents.
+_tasks_done: list = []
+
+
+def _remember_failure(task) -> None:
+    if not task.cancelled() and getattr(task, "_log_traceback", False):
+        _tasks_done.append(task)
+
+
+def _task_factory(loop, coro, **kwargs):
+    task = asyncio.Task(coro, loop=loop, **kwargs)
+    if getattr(getattr(coro, "cr_code", None), "co_filename", "").startswith("<cell-"):
+        task.add_done_callback(_remember_failure)
+    return task
+
+
+asyncio.get_running_loop().set_task_factory(_task_factory)
+
+
+def _say_failed_tasks() -> None:
+    for task in _tasks_done:
+        if task._log_traceback:  # False once somebody has read the exception
+            task._log_traceback = False
+            exc = task.exception()
+            print(f"[tâche de fond en échec] {task.get_coro().__qualname__}(): {type(exc).__name__}: {exc}")
+    _tasks_done.clear()
+
+
+# A module of the user edited after its import: a second `import` gives the old version again.
+_modules_seen: dict[str, tuple[str, int]] = {}
+_modules_count = 0
+
+
+def _user_modules() -> None:
+    global _modules_count
+    if len(sys.modules) == _modules_count:
+        return
+    _modules_count = len(sys.modules)
+    for name, module in list(sys.modules.items()):
+        file = getattr(module, "__file__", None)
+        if name not in _modules_seen and isinstance(file, str) and file.endswith(".py"):
+            file = os.path.abspath(file)
+            if file.startswith(_ROOTS) and not file.startswith(_NOISE) and "/site-packages/" not in file:
+                _modules_seen[name] = (file, _mtime(file))
+
+
+def _mtime(file: str) -> int:
+    try:
+        return os.stat(file).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _say_stale_modules(codes) -> None:
+    names = {n for code in codes for n in code.co_names}
+    for name, (file, seen) in list(_modules_seen.items()):
+        if (now := _mtime(file)) == seen or not now:
+            continue
+        if "reload" in names or name not in sys.modules:
+            _modules_seen[name] = (file, now)
+        elif name.split(".")[-1] in names or name in names:
+            _modules_seen[name] = (file, now)
+            print(f"[module {name} modifié sur le disque depuis son import: importlib.reload({name}) pour la nouvelle version]")
+
+
 def _in_cell(handle) -> bool:
     """The cell itself waits for the command (not rlm's own watcher, which waits for all of them)."""
     task = asyncio.current_task()
@@ -654,8 +836,13 @@ _run_codes = _repl._run_codes
 async def _run_codes_checked(codes, ns):
     global _shown
     _failed.clear()
+    _say_failed_tasks()  # since the last cell
     try:
         value = await _run_codes(codes, ns)
+        if inspect.iscoroutine(value) and inspect.getcoroutinestate(value) == inspect.CORO_CREATED:
+            print(f"[await oublié] {value.__qualname__}() n'a pas été exécuté: écris `await {value.__qualname__}(...)`")
+            if not any(v is value for v in list(ns.values())):
+                value.close()  # or Python would complain of it in a later cell
         for result in value if isinstance(value, (list, tuple)) else (value,):
             if isinstance(result, _BashResult):
                 result.exit_code  # about to be shown
@@ -670,6 +857,9 @@ async def _run_codes_checked(codes, ns):
         sys.stdout, sys.stderr = _stdout, _stderr
         if moved:
             print(f"[{' et '.join(moved)} rétabli: la cellule l'avait remplacé, ce qu'elle a écrit ailleurs n'est pas affiché]")
+        _say_failed_tasks()
+        _say_stale_modules(codes)
+        _user_modules()
         for command, result in _failed:
             if not result.__dict__.get("_read") and not (result.__dict__["exit_code"] == 1 and _QUIET_1.search(command)):
                 print(f"[bash: code {result.__dict__['exit_code']}, non lu] {command[:200]!r}")
@@ -687,6 +877,8 @@ _NOISE = tuple(str(p) + "/" for p in {sys.prefix, sys.base_prefix, os.path.realp
 
 
 def _emit(**action) -> None:
+    if "c" in action:
+        action["c"] = _masked(action["c"])
     os.write(_act_fd, (json.dumps(action, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
 
 
@@ -733,8 +925,6 @@ def _audit(event: str, args: tuple) -> None:
 
 
 if _ACT:
-    import tempfile
-
     tempfile.gettempdir()  # its one-off probe file must not show up as an action
 
     _act_fd = os.open(_ACT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)

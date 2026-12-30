@@ -4,6 +4,7 @@
 # `python -m rlm.repl` process that this module drives over the documented JSON-lines protocol.
 import ast
 import asyncio
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -37,7 +38,7 @@ JOURNAL = JOURNAL_DIR / f"{os.getpid()}.jsonl"  # one journal per server process
 SNAPSHOT_EXTRA = SESSION_DIR / "state.extra.json"  # cwd and names of changed env variables, written by uhx.py
 OUTPUTS_DIR = SESSION_DIR / "outputs"  # full text of the last truncated outputs: <n>.txt
 OUTPUTS_KEPT = 10
-ACTIONS = STATE_DIR / f"actions-{os.getpid()}.jsonl"  # written by the kernel (uhx.py), emptied after each cell
+ACTIONS = STATE_DIR / f"actions-{os.getpid()}.jsonl"  # written by the kernel (uhx.py), read after each cell
 ACTIVITY_LOG = Path(os.environ.get("UHX_LOG") or HOME / ".claude" / "state" / "py_run-activity.jsonl")
 
 # context-mode's PostToolUse hook replaces any MCP result over CTX_REPLACE_TRIGGER_BYTES (default 4096, measured
@@ -52,8 +53,9 @@ INTERRUPT_GRACE = float(os.environ.get("REPL_INTERRUPT_GRACE", "5"))
 SNAPSHOT_MIN_INTERVAL = 5.0
 SNAPSHOT_COST_FACTOR = 10  # wait at least 10x the last snapshot's duration: at most ~10 % of the time goes to snapshots
 SNAPSHOT_TIMEOUT = float(os.environ.get("REPL_SNAPSHOT_TIMEOUT", "30"))
-RESTORE_MAX_AGE = 12 * 3600
-SESSION_DIR_MAX_AGE = 7 * 86400  # well past RESTORE_MAX_AGE: nothing in it can be restored any more
+SESSION_DIR_MAX_AGE = 7 * 86400
+# With a session id, the state is that very conversation's: good for as long as it is kept. Else it may be any chat's.
+RESTORE_MAX_AGE = SESSION_DIR_MAX_AGE if SESSION else 12 * 3600
 MAX_TIMEOUT = 1800.0
 ORPHAN_GRACE = 5.0
 MEMORY_WARN = int(os.environ.get("REPL_MEMORY_WARN_MB", "1536")) << 20  # 0: never
@@ -95,7 +97,7 @@ bash = _uhx_rlm.bash
 from uhx import run_cmd, spawn_cmd, cg, state, save, load, delete, reset, last_output, view, edit, wait
 """
 
-BASH_MAGIC = re.compile(r"\A(?:[ \t]*\r?\n)*[ \t]*%%bash\b[^\r\n]*(?:\r?\n|\Z)")
+BASH_MAGIC = re.compile(r"\A(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*%%bash\b([^\r\n]*)(?:\r?\n|\Z)")
 
 
 class Capped:
@@ -139,13 +141,31 @@ class Capped:
         return f"{head}\n[... {self.dropped} chars dropped ...]\n{tail}"
 
 
+_actions_read = 0  # bytes of ACTIONS already read: emptying it would lose what a background command writes meanwhile
+
+
 def _drain_actions() -> list[dict]:
+    global _actions_read
     try:
-        raw = ACTIONS.read_text(errors="replace")
-        os.truncate(ACTIONS, 0)
-        return [json.loads(line) for line in raw.splitlines()]
-    except (OSError, ValueError):
+        with open(ACTIONS, "rb") as fh:
+            fh.seek(_actions_read)
+            raw = fh.read()
+    except OSError:
         return []
+    raw = raw[:raw.rfind(b"\n") + 1]  # a line being written waits for the next call
+    _actions_read += len(raw)
+    actions = []
+    for line in raw.splitlines():
+        try:
+            actions.append(json.loads(line))
+        except ValueError:
+            pass
+    return actions
+
+
+# Same rule as uhx.py, which masks the commands before they are written.
+SECRET = re.compile(r"""(?i)((?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key)\w*["']?(?:\s*[=:]\s*|(?<=password)\s+|(?<=token)\s+(?=\S{20}))["']?"""
+                    r"""|bearer\s+|authorization:\s*(?:basic\s+)?)(?!bearer\b)([^\s"'&;|]{6,})|\b(?:sk|pk|rk)-[\w-]{16,}|\bgh[pousr]_\w{16,}|\bAKIA\w{12,}|\beyJ[\w-]{16,}\.[\w.-]+""")
 
 
 # Low estimate of the same work with Read/Bash, ~30 tokens to write a tool call. An output counts for at most what these
@@ -193,7 +213,7 @@ def _log_activity(ex: "Execution", flag: str, code: str, text: str, started: flo
                 actions.append(a)
         used, base = _estimate(actions, code, text)
         count = {k: sum(a["k"] == k for a in actions) for k in ("bash", "read", "write", "delete")}
-        title = next((ln.strip() for ln in code.splitlines() if ln.strip()), "")[:120]
+        title = SECRET.sub(lambda m: f"{m[1] or ''}***", next((ln.strip() for ln in code.splitlines() if ln.strip()), ""))[:120]
         rec = {"id": ex.rid[:12], "t": round(started * 1000), "ms": round((time.time() - started) * 1000), "app": app,
                "session": SESSION, "cwd": CWD, "title": title, "ok": not flag and ex.error is None, "used": used, "base": base, "cut": cut,
                "count": count, "actions": sorted(actions, key=lambda a: a["k"] == "read")[:40]}
@@ -229,6 +249,7 @@ class Execution:
         self.memory = 0  # kernel footprint when the cell went over MEMORY_LIMIT
         self.done: asyncio.Future = asyncio.get_running_loop().create_future()
         self.died = False
+        self.waited = 0.0  # seconds behind another call, which `timeout` does not count
 
 
 class KernelError(RuntimeError):
@@ -461,6 +482,9 @@ class Kernel:
         env["NO_COLOR"] = "1"
         env.setdefault("MallocLargeCache", "0")  # macOS keeps freed large blocks otherwise: 500 MB deleted left 1.5 GB in use
         env["UHX_ACTIONS"] = str(ACTIONS)
+        global _actions_read
+        ACTIONS.unlink(missing_ok=True)  # the last kernel is gone
+        _actions_read = 0
         self.ready = asyncio.get_running_loop().create_future()
         self.pids.clear()
         self.proc = await asyncio.create_subprocess_exec(
@@ -498,6 +522,7 @@ class Kernel:
                 self.notes.append(f"[état précédent non restauré: snapshot vieux de {_age(age)} (limite {RESTORE_MAX_AGE // 3600} h), "
                                   f"{len(names)} variable(s) à recréer: {', '.join(names[:12])}{'…' if len(names) > 12 else ''}]")
             return ""
+        place = await self._restore_extra()  # first: local modules are imported from the saved cwd and sys.path
         ex = await self._request({"type": "restore", "path": str(SNAPSHOT)}, 60)
         if ex.status != "ok":
             return f"[restauration impossible: {ex.extra.get('reason', ex.status)}]"
@@ -509,7 +534,7 @@ class Kernel:
         for key, said in (("copies", "objets partagés revenus en copies, liens à refaire"), ("unsearched", "liens non vérifiés (plus de 200000 objets)")):
             if linked := ex.extra.get(key):
                 extra += f"\n[{said}: {', '.join(linked[:12])}{'…' if len(linked) > 12 else ''}]"
-        extra += await self._restore_extra()
+        extra += place
         if not names and not lost:
             return extra.lstrip()
         age = _age(time.time() - SNAPSHOT.stat().st_mtime)
@@ -523,7 +548,7 @@ class Kernel:
         """Go back to the snapshot's cwd; name (never show) the environment variables and the variables that are gone."""
         try:
             extra = json.loads(SNAPSHOT_EXTRA.read_text())
-            cwd, env, unsaved = extra["cwd"], extra["env"], extra.get("unsaved") or []
+            cwd, env, unsaved, path = extra["cwd"], extra["env"], extra.get("unsaved") or [], extra.get("path") or []
         except (OSError, ValueError, KeyError, TypeError):
             return ""
         msg = ""
@@ -533,6 +558,9 @@ class Kernel:
                 msg += f"\n[dossier courant rétabli: {cwd}]"
             except KernelError:
                 msg += f"\n[dossier courant non rétabli: {cwd}; maintenant {CWD}]"
+        if path:
+            with contextlib.suppress(KernelError):
+                await self._internal(f"import sys as _uhx_sys\nfor _uhx_i, _uhx_p in {path!r}: _uhx_sys.path.insert(_uhx_i, _uhx_p)")
         if unsaved:
             msg += f"\n[non sauvegardées (nom réservé ou en _), à recréer: {', '.join(unsaved[:12])}{'…' if len(unsaved) > 12 else ''}]"
         if env:
@@ -676,10 +704,13 @@ class Kernel:
     # ---- cells -------------------------------------------------------------
     async def run(self, code: str, timeout: float) -> tuple[Execution, str]:
         """Run one cell. Returns (execution, flag) with flag in {'', 'timeout', 'killed'}."""
+        asked = time.monotonic()
         async with self.exec_lock:
+            waited = time.monotonic() - asked
             await self._settle()
             await self.ensure_running()
             ex = Execution()
+            ex.waited = waited
             self.waiters[ex.rid] = ex
             self.current = ex
             flag = ""
@@ -881,6 +912,17 @@ def _unrepr(text: str) -> str:
     return text
 
 
+ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+OVERWRITTEN = re.compile(r"[^\r\n]*\r(?=[^\r\n])")
+
+
+def _as_on_screen(text: str) -> str:
+    """Without colours, and with the last state of a progress bar instead of all of them."""
+    if "\x1b" in text:
+        text = ESCAPE.sub("", text)
+    return OVERWRITTEN.sub("", text) if "\r" in text else text
+
+
 def _ends_with_expression(code: str) -> bool:
     try:
         body = ast.parse(code).body
@@ -894,6 +936,8 @@ RESULT_CUT = re.compile(r"\n\[\.\.\. result truncated at \d+ characters \.\.\.\]
 
 def _format(ex: Execution, flag: str, timeout: float, code: str) -> str:
     parts: list[str] = []
+    if ex.waited >= 2:
+        parts.append(f"[a attendu {ex.waited:.0f} s la fin d'un autre appel ou d'un snapshot]")
     parts.extend(KERNEL.notes)
     KERNEL.notes.clear()
     pending = KERNEL.notices
@@ -905,10 +949,10 @@ def _format(ex: Execution, flag: str, timeout: float, code: str) -> str:
     if bg:
         parts.append("[sortie hors appel]\n" + bg[-1500:])
         KERNEL.bg = Capped(100_000, 100_000)
-    out = ex.out.text().lstrip("\r\n").rstrip()  # keep the first line's indentation (YAML, code, diffs)
+    out = _as_on_screen(ex.out.text()).lstrip("\r\n").rstrip()  # keep the first line's indentation (YAML, code, diffs)
     if out:
         parts.append(out)
-    err = ex.err.text().lstrip("\r\n").rstrip()
+    err = _as_on_screen(ex.err.text()).lstrip("\r\n").rstrip()
     if err:
         parts.append(f"[stderr]\n{err}")
     if ex.result is not None:
@@ -954,6 +998,8 @@ async def py_run(code: str, ctx: Context, timeout: float = 130.0) -> str:
         return "[ok]"
     source, started = code, time.time()
     magic = BASH_MAGIC.match(code)
+    if magic and (option := magic[1].strip()):
+        return f"[error] %%bash takes no option ({option}): put `set {option}` or the like on the next line. Nothing was run."
     if magic:
         body = code[magic.end():]
         code = (f"_uhx_r = await bash({body!r})\nprint(_uhx_r.output, end='')\n"

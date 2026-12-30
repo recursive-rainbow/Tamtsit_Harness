@@ -555,6 +555,167 @@ def sig(names):
 """
 
 
+class Files(unittest.IsolatedAsyncioTestCase):
+    async def test_edit_says_why_it_failed(self):
+        async with server() as s:
+            await run(s, r"""open('t.py','w').write('def f():\n\treturn 1\n\ndef g():\n\treturn 1\n'); open('c.txt','w',newline='').write('a\r\nb\r\n'); open('l.txt','wb').write('x\ncafé 1\n'.encode('latin-1'))""")
+            self.assertIn("same text with other whitespace at line 1", await run(s, r"edit('t.py', 'def f():\n    return 1', 'x')"))
+            self.assertIn("found 2 (lines 2, 5)", await run(s, r"edit('t.py', 'return 1', 'x')"))
+            self.assertIn("the file has CRLF line ends", await run(s, r"edit('c.txt', 'a\nb', 'x')"))
+            r = await run(s, "edit('l.txt', '1', '2')")
+            self.assertIn("not valid utf-8 (line 2)", r)
+            self.assertIn("encoding=", r)
+            self.assertIn("1 replacement", await run(s, "edit('l.txt', 'é 1', 'é 2', encoding='latin-1')"))
+            self.assertEqual(await run(s, "open('l.txt','rb').read()"), repr("x\ncafé 2\n".encode("latin-1")))
+            self.assertIn("not valid utf-8", await run(s, "view('l.txt')"))
+            self.assertEqual(await run(s, "view('l.txt', encoding='latin-1')"), "1\tx\n2\tcafé 2")
+
+    async def test_edit_is_atomic_and_keeps_the_file_what_it_was(self):
+        async with server() as s:
+            r = await run(s, """import os, builtins
+open('a.sh','w').write('un'); os.chmod('a.sh', 0o751); os.symlink('a.sh', 'lien'); os.link('a.sh', 'dur')
+edit('lien', 'un', 'deux')
+(os.path.islink('lien'), open('a.sh').read(), oct(os.stat('a.sh').st_mode)[-3:], open('dur').read(), sorted(os.listdir('.')))""")
+            self.assertEqual(r, "(True, 'deux', '751', 'deux', ['a.sh', 'dur', 'lien'])")
+            r = await run(s, """open('b.txt','w').write('intact'); real = os.replace
+def broken(*a): raise OSError('disque plein')
+os.replace = broken
+try: edit('b.txt', 'intact', 'x')
+except OSError as e: print(e)
+finally: os.replace = real
+open('b.txt').read(), [n for n in os.listdir('.') if 'b.txt' in n]""")
+            self.assertEqual(r, "disque plein\n('intact', ['b.txt'])")
+
+    @unittest.skipUnless(shutil.which("codegraph"), "codegraph not installed")
+    async def test_cg_says_where_it_looked_and_cuts_by_file(self):
+        d = Path(tempfile.mkdtemp(prefix="uhx-cg2-"))
+        for sub in ("un", "deux"):
+            (d / sub).mkdir()
+            (d / sub / "m.py").write_text("def gamma_ray():\n" + "".join(f"    x{i} = {i}  # {'remplissage ' * 4}\n" for i in range(140)) + "    return 1\n")
+        subprocess.run(["codegraph", "init", str(d)], check=True, capture_output=True)
+        async with server() as s:
+            r = await run(s, f"t = await cg('gamma_ray', cwd={str(d)!r}, limit=6000); print(t); len(t)")
+            self.assertIn(f"[index: {os.path.realpath(d)}", r)
+            self.assertNotIn("truncated to protect", r)
+            self.assertRegex(r, r"\[not shown: (un|deux)/m\.py")
+            r = await run(s, f"await cg('gamma_ray', cwd={str(d)!r}, within='un')")
+            self.assertIn("un/m.py`**", r)
+            self.assertNotIn("deux/m.py`**", r)
+            self.assertIn("deux/m.py`**", await run(s, f"t = await cg('gamma_ray', cwd={str(d)!r}, limit=None); t[t.index('deux/m.py`**') - 40:][:80]"))
+            self.assertIn("no file of the answer is under", await run(s, f"await cg('gamma_ray', cwd={str(d)!r}, within='trois')"))
+
+
+class KernelCare(unittest.IsolatedAsyncioTestCase):
+    async def test_commands_do_not_see_the_kernel_modules(self):
+        async with server(PYTHONPATH="/tmp/mine") as s:
+            r = await run(s, "(await bash('echo \"[$PYTHONPATH]\"; python3 -c \"import uhx\" 2>&1 | tail -1')).output")
+            self.assertEqual(r.strip(), "[/tmp/mine]\nModuleNotFoundError: No module named 'uhx'")
+        async with server(PYTHONPATH="") as s:
+            self.assertEqual(await run(s, "import os; os.environ.get('PYTHONPATH')"), "None")
+
+    async def test_failed_background_task_is_said_once(self):
+        async with server() as s:
+            r = await run(s, "import asyncio\nasync def f(t):\n    await asyncio.sleep(t); raise ValueError('boom')\na = asyncio.create_task(f(0)); await asyncio.sleep(.1); 'fini'")
+            self.assertIn("[tâche de fond en échec] f(): ValueError: boom", r)
+            self.assertEqual(await run(s, "1"), "1")
+            await run(s, "b = asyncio.create_task(f(.3))")
+            await asyncio.sleep(.6)
+            self.assertIn("ValueError: boom", await run(s, "2"))
+            for quiet in ("try: await asyncio.create_task(f(0))\nexcept ValueError: print('vu')", "await asyncio.gather(f(0), return_exceptions=True)",
+                          "c = asyncio.create_task(asyncio.sleep(9)); c.cancel(); await asyncio.sleep(0)"):
+                self.assertNotIn("tâche de fond", await run(s, quiet), quiet)
+
+    async def test_forgotten_await_is_said(self):
+        async with server() as s:
+            r = await run(s, "cg('x')")
+            self.assertIn("[await oublié] cg() n'a pas été exécuté", r)
+            self.assertEqual(await run(s, "1"), "1")
+            await run(s, "async def g(): return 7\nc = g()")
+            self.assertIn("await oublié", await run(s, "c"))
+            self.assertEqual(await run(s, "await c"), "7")
+
+    async def test_deleted_folder_is_explained(self):
+        async with server() as s:
+            r = await run(s, "import os; home = os.getcwd(); os.mkdir('d'); os.chdir('d'); os.rmdir('../d'); await bash('pwd')")
+            self.assertIn("the current folder no longer exists: os.chdir() to another one", r)
+            self.assertIn("exit 0", await run(s, "os.chdir(home); await bash('pwd')"))
+
+    async def test_sys_path_and_local_modules_come_back(self):
+        async with server() as s:
+            await run(s, "import os, sys; os.mkdir('sub'); os.chdir('sub'); os.mkdir('mods'); open('mods/zz_local.py', 'w').write('V = 1'); sys.path.insert(0, 'mods'); import zz_local; keep = zz_local")
+            await asyncio.sleep(1.5)
+            await run(s, "os._exit(1)")
+            r = await run(s, "zz_local.V, sys.path[0]")
+            self.assertTrue(r.endswith("(1, 'mods')"), r)
+            self.assertNotIn("non restaurées", r)
+            r = await run(s, "open('mods/zz_local.py', 'w').write('V = 22'); os.utime('mods/zz_local.py', (1, 1))\nimport zz_local; zz_local.V")
+            self.assertTrue(r.startswith("1\n") or r.endswith("\n1"), r)
+            self.assertIn("[module zz_local modifié sur le disque depuis son import", r)
+            self.assertEqual(await run(s, "import importlib; importlib.reload(zz_local).V"), "22")
+            self.assertEqual(await run(s, "zz_local.V"), "22")
+
+    async def test_a_session_resumed_days_later_gets_its_variables(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-old-")
+        try:
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="old") as s:
+                d = Path(await run(s, "import os; x = 41; os.environ['UHX_STATE_DIR']"))
+                await asyncio.sleep(1.5)
+            os.utime(d / "state.snap", (time.time() - 40 * 3600,) * 2)
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="old") as s:
+                r = await run(s, "x + 1")
+                self.assertIn("il y a 40 h", r)
+                self.assertTrue(r.endswith("\n42"), r)
+        finally:
+            cleanup_state(cwd)
+
+
+class Display(unittest.IsolatedAsyncioTestCase):
+    async def test_progress_bars_and_colours_are_reduced_to_what_a_screen_shows(self):
+        async with server() as s:
+            self.assertEqual(await run(s, r"print('a\r50%\r100%'); print('\x1b[1;31mrouge\x1b[0m \x1b[K.')"), "100%\nrouge .")
+            self.assertEqual(await run(s, r"import sys; print('10%\r20%', file=sys.stderr)"), "[stderr]\n20%")
+            self.assertEqual(await run(s, r"print('x\r\ny\r\n', end='')"), "x\r\ny")  # CRLF text is not a progress bar
+            self.assertEqual(await run(s, r"'\x1b[1m', 'a\rb'"), r"('\x1b[1m', 'a\rb')")
+
+    async def test_bash_cell_may_start_with_comments_and_has_no_options(self):
+        async with server() as s:
+            self.assertEqual(await run(s, "# note\n\n%%bash\necho x"), "x")
+            r = await run(s, "%%bash -e\nfalse; echo suite")
+            self.assertIn("%%bash takes no option (-e)", r)
+            self.assertNotIn("suite\n", r)
+
+    async def test_time_spent_behind_another_call_is_said(self):
+        async with server() as s:
+            await run(s, "import asyncio")
+            _, r = await asyncio.gather(run(s, "await asyncio.sleep(3)"), run(s, "'b'"))
+            self.assertRegex(r, r"^\[a attendu 3 s la fin d'un autre appel ou d'un snapshot\]\nb$")
+            self.assertEqual(await run(s, "'c'"), "c")
+
+    async def test_secrets_stay_out_of_the_journal_and_of_state(self):
+        log = Path(tempfile.mkdtemp(prefix="uhx-sec-")) / "log.jsonl"
+        fake = "Zx9" * 8  # not a real key
+        async with server(UHX_LOG=str(log)) as s:
+            await run(s, f"api_key = '{fake}'; note = 'le token compte'; cle = 'sk-{fake}'\n"
+                         f"await bash('true --password={fake}; true \"Authorization: Bearer {fake}\"; true API_TOKEN={fake} ghp_{fake}; true compter tokens ensemble')")
+            r = await run(s, "state()")
+            self.assertNotIn(fake, r)
+            self.assertIn("le token compte", r)
+            self.assertEqual(await run(s, "api_key"), fake)  # the value itself is untouched
+        text_ = log.read_text()
+        self.assertNotIn(fake, text_)
+        self.assertIn("compter tokens ensemble", text_)
+
+    async def test_actions_of_background_commands_are_not_lost(self):
+        log = Path(tempfile.mkdtemp(prefix="uhx-act2-")) / "log.jsonl"
+        async with server(UHX_LOG=str(log)) as s:
+            await run(s, "import asyncio\nasync def many():\n    for i in range(150): await bash(f'echo n{i}')\nt = asyncio.create_task(many())")
+            for _ in range(200):
+                await run(s, "await asyncio.sleep(.01)")
+            self.assertEqual(await run(s, "await t"), "None")
+        seen = [a["c"] for line in log.read_text().splitlines() for a in json.loads(line)["actions"] if a["k"] == "bash"]
+        self.assertEqual(sorted(seen), sorted(f"echo n{i}" for i in range(150)))
+
+
 class Links(unittest.IsolatedAsyncioTestCase):
     """Objects shared by several variables stay shared after a restart; a link that is lost is said."""
     KILL = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
@@ -765,7 +926,7 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
             await run(s, "import time\nclass Slow:\n    def __reduce__(self):\n        time.sleep(8)\n        return (int, ())\n"
                          "slow = Slow(); mark = 'kept'")
             await asyncio.sleep(1)  # the snapshot is running: its duration must not count in the cell's timeout
-            self.assertEqual(await run(s, "print(mark, type(slow).__name__)", timeout=2), "kept Slow")
+            self.assertRegex(await run(s, "print(mark, type(slow).__name__)", timeout=2), r"^\[a attendu \d+ s .*snapshot\]\nkept Slow$")
 
     async def test_stuck_snapshot_is_abandoned_and_state_kept(self):
         async with server(REPL_SNAPSHOT_TIMEOUT="2") as s:
@@ -833,10 +994,10 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
                 d = Path(await run(s, "import os; x = 1; os.environ['UHX_STATE_DIR']"))
                 await asyncio.sleep(1.5)
-            os.utime(d / "state.snap", (time.time() - 13 * 3600,) * 2)
+            os.utime(d / "state.snap", (time.time() - 170 * 3600,) * 2)
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
                 r = await run(s, "'x' in globals()")
-                self.assertRegex(r, r"^\[état précédent non restauré: .*13 h.*\]\nFalse$")
+                self.assertRegex(r, r"^\[état précédent non restauré: .*170 h.*\]\nFalse$")
                 self.assertEqual(await run(s, "1"), "1")
         finally:
             cleanup_state(cwd)
