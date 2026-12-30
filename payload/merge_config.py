@@ -1,6 +1,7 @@
 """Add py_run to the config files of Claude Code and Claude Desktop. Idempotent; backs up every file it changes.
 
-Usage: python merge_config.py HOME [--yes]
+Usage: python merge_config.py HOME [--yes] [--allow-py-run]
+--yes answers every question but one: running py_run without confirmation, which needs --allow-py-run.
 Touches: ~/.claude.json (MCP server), ~/.claude/settings.json (permission, hook, env),
 ~/.claude/CLAUDE.md (usage rules),
 ~/Library/Application Support/Claude/claude_desktop_config.json (MCP server for the Desktop chat). Shows each change and asks before writing.
@@ -13,6 +14,7 @@ from pathlib import Path
 
 home = Path(sys.argv[1])
 yes = "--yes" in sys.argv
+allow_py_run = "--allow-py-run" in sys.argv
 claude = home / ".claude"
 py = str(claude / "repl-venv/bin/python")
 stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -33,15 +35,15 @@ def load(path: Path) -> dict:
         sys.exit(f"ERREUR: {path} n'est pas du JSON valide, rien n'a été modifié.")
 
 
-def save(path: Path, data: dict, changes: list[str]) -> None:
+def save(path: Path, data: dict, changes: list[str], agreed: bool = False) -> None:
     if not changes:
         print(f"= {path}: déjà configuré")
         return
     print(f"\n{path}:\n  - " + "\n  - ".join(changes))
-    if not confirm("Appliquer ces changements ?"):
+    if not agreed and not confirm("Appliquer ces changements ?"):
         print("  ignoré")
         return
-    if path.exists():
+    if path.exists() and not Path(f"{path}.bak-{stamp}").exists():  # settings.json is written twice: keep the original
         shutil.copy2(path, f"{path}.bak-{stamp}")
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     print(f"  écrit (sauvegarde: {path.name}.bak-{stamp})" if Path(f"{path}.bak-{stamp}").exists() else "  écrit")
@@ -56,13 +58,10 @@ changes = [] if servers.get("tamtsit") == want else ["serveur MCP 'tamtsit' (out
 servers["tamtsit"] = want
 save(cj_path, cj, changes)
 
-# 2. settings.json: permission, Bash hook, output budget
+# 2. settings.json: Bash hook, output budget
 st_path = claude / "settings.json"
 st = load(st_path)
 changes = []
-allow = st.setdefault("permissions", {}).setdefault("allow", [])
-if "mcp__tamtsit__*" not in allow:
-    allow.append("mcp__tamtsit__*"); changes.append("autoriser py_run sans demande de permission")
 hook_cmd = f"'{py}' '{claude / 'hooks/prefer_py_run.py'}'"
 pre = st.setdefault("hooks", {}).setdefault("PreToolUse", [])
 if not any("prefer_py_run.py" in h.get("command", "") for e in pre for h in e.get("hooks", [])):
@@ -72,6 +71,18 @@ env = st.setdefault("env", {})  # also py_run's own output budget: without it, o
 if env.get("CTX_REPLACE_TRIGGER_BYTES") != "12000":
     env["CTX_REPLACE_TRIGGER_BYTES"] = "12000"; changes.append("budget de sortie de py_run : CTX_REPLACE_TRIGGER_BYTES=12000")
 save(st_path, st, changes)
+
+# 2b. Permission, on its own: refusing it must cost nothing else
+st = load(st_path)  # as written: the changes above may have been refused
+allow = st.setdefault("permissions", {}).setdefault("allow", [])
+if "mcp__tamtsit__*" in allow:
+    print("= py_run: déjà autorisé sans confirmation")
+elif yes and not allow_py_run:
+    print("= py_run: chaque appel demandera confirmation (--allow-py-run pour l'autoriser)")
+else:
+    allow.append("mcp__tamtsit__*")
+    save(st_path, st, ["FACULTATIF : autoriser py_run SANS confirmation. Il exécute n'importe quel code avec vos droits "
+                       "(fichiers, réseau, commandes)"], agreed=allow_py_run)
 
 # 3. CLAUDE.md usage rules (between markers, so a re-run does not duplicate them)
 md_path = claude / "CLAUDE.md"

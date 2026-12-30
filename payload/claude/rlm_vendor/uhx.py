@@ -36,6 +36,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 import dill
+import uhx_secrets
 from rlm import repl as _repl
 from rlm import variables as _variables
 from rlm.bash import BashHandle as _BashHandle
@@ -52,6 +53,7 @@ else:
     os.environ.pop("PYTHONPATH", None)
 
 _STATE_DIR = Path(os.environ.get("UHX_STATE_DIR") or Path.home() / ".claude" / "state")
+_SAVE_DIR = Path(os.environ.get("UHX_SAVE_DIR") or _STATE_DIR)  # without a session id: shared by the servers of a folder
 
 
 class ExitBlocked(RuntimeError):
@@ -122,20 +124,35 @@ def _load_class(blob: bytes) -> type:
     return dill.loads(blob)
 
 
+class HoldsSecret(Exception):
+    """The variable stays in memory only: a snapshot is a readable file. The host knows this name."""
+
+
+_secret_ids: set[int] = set()  # while a snapshot runs: see uhx_secrets.find
+_secret_values: set[bytes] = set()
+
+
 def _fast_dump(value, file, _dill_dump=dill.dump) -> None:
     """dill.dump for snapshots, 10 to 40x faster on lists and dicts; dill.load reads both formats."""
     buffer = io.BytesIO()
+    if id(value) in _secret_ids:
+        raise HoldsSecret
+    fast = True
     try:
         pickler = _FastPickler(_repl._CappedWriter(buffer, file._limit), protocol=5)
         pickler.dump(value)
     except _repl._SnapshotSizeLimitExceeded:
         raise
     except Exception:
-        pickler = dill.Pickler(file, dill.settings["protocol"])
+        fast, buffer = False, io.BytesIO()
+        pickler = dill.Pickler(_repl._CappedWriter(buffer, file._limit), dill.settings["protocol"])
         pickler.dump(value)
+    if uhx_secrets.holds(buffer.getvalue(), _secret_values):
+        raise HoldsSecret
+    file.write(buffer.getbuffer())
+    if not fast:
         objects = len(pickler.memo)
     else:
-        file.write(buffer.getbuffer())
         objects = buffer.getvalue().count(pickle.MEMOIZE) if _parts is not None and type(value) not in _BY_VALUE else 0
     if _parts is not None:
         _parts.append((value, _identities(value, pickler, objects), objects > _SHARE_MAX))
@@ -277,12 +294,16 @@ _dill_snapshot_state = _repl._snapshot_state
 
 
 def _snapshot_state(ns, *args, **kwargs):
-    global _parts
+    global _parts, _secret_ids, _secret_values
     # A helper is defined again at each start; a user variable that took its name is saved like any other.
     kept = {k: v for k, v in ns.items() if v is not _HELPERS.get(k, _NOTHING)}
     args = (kept, *args)
-    original = dill.dump
+    _secret_ids, _secret_values = uhx_secrets.find(kept, os.environ)
+    hidden = {n for n, v in kept.items() if id(v) in _secret_ids}
+    original, globalvars = dill.dump, dill.detect.globalvars
     dill.dump = _fast_dump
+    # A function is saved with the globals it uses: without the secret ones, which it finds again in the namespace.
+    dill.detect.globalvars = lambda *a, **k: {n: v for n, v in globalvars(*a, **k).items() if n not in hidden}
     _parts = []
     try:
         with warnings.catch_warnings():  # what is not saved is named at the next restart
@@ -296,7 +317,8 @@ def _snapshot_state(ns, *args, **kwargs):
                         _links_failed.append(exc)  # said once
                         print(f"[liens entre variables non enregistrés: {exc!r}]", file=sys.__stderr__)
     finally:
-        dill.dump = original
+        dill.dump, dill.detect.globalvars = original, globalvars
+        _secret_ids, _secret_values = set(), set()
         _parts = None
         _class_blobs.clear()
     if "error" not in result and os.path.basename(args[1]) == "state.snap":
@@ -444,15 +466,6 @@ async def cg(query: str, cwd: str | None = None, timeout: float = 30.0, within: 
     return "\n".join(out)
 
 
-# Values that follow a secret's name, and keys known by their prefix. The host has the same rule for the titles of its journal.
-_SECRET = re.compile(r"""(?i)((?:pass(?:word|wd|phrase)?|secret|token|api[_-]?key|access[_-]?key)\w*["']?(?:\s*[=:]\s*|(?<=password)\s+|(?<=token)\s+(?=\S{20}))["']?"""
-                     r"""|bearer\s+|authorization:\s*(?:basic\s+)?)(?!bearer\b)([^\s"'&;|]{6,})|\b(?:sk|pk|rk)-[\w-]{16,}|\bgh[pousr]_\w{16,}|\bAKIA\w{12,}|\beyJ[\w-]{16,}\.[\w.-]+""")
-
-
-def _masked(text: str) -> str:
-    return _SECRET.sub(lambda m: f"{m[1] or ''}***", text)
-
-
 def state() -> str:
     """One line per variable you made (name, type, size/shape/value)."""
     rows = _variables.describe(_repl._user_ns, _repl._ALWAYS_SKIP)
@@ -460,25 +473,30 @@ def state() -> str:
     for row in rows:
         extra = row.get("value") or (f"len={row['len']} {row.get('unit', '')}".strip() if "len" in row else "") or (
             f"shape={row['shape']}" if "shape" in row else "") or row.get("signature", "")
-        shown = _masked(f"{row['name']}={extra}")[len(row["name"]) + 1:] if row.get("value") else extra
+        shown = uhx_secrets.masked(f"{row['name']}={extra}")[len(row["name"]) + 1:] if row.get("value") else extra
         lines.append(f"- {row['name']}: {row['type']} {shown}".rstrip())
     return "\n".join(lines) or "No user variables yet."
 
 
 def _paths(path: str | None) -> tuple[str, str]:
-    snap = path or str(_STATE_DIR / "manual.snap")
+    snap = path or str(_SAVE_DIR / "manual.snap")
     return snap, snap + ".manifest.json"
 
 
 def save(path: str | None = None) -> dict:
-    """Snapshot the namespace now (dill; 16 MiB per variable, 256 MiB total)."""
+    """Snapshot the namespace now (dill; 16 MiB per variable, 256 MiB total; no secrets)."""
     snap, man = _paths(path)
     return _repl._snapshot_state(_repl._user_ns, snap, man, _repl.DEFAULT_SNAPSHOT_MAX_BYTES,
                                  _repl.DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES, False)
 
 
 def load(path: str | None = None) -> dict:
-    """Restore a snapshot made by save()."""
+    """Restore a snapshot made by save(). Without one, names the automatic snapshots of earlier servers, if any."""
+    if path is None and not (_SAVE_DIR / "manual.snap").exists():
+        found = sorted(((p.stat().st_mtime, str(p)) for p in _SAVE_DIR.glob("p-*/state.snap") if p.parent != _STATE_DIR), reverse=True)
+        if found:
+            shown = ", ".join(f"load({p!r}) ({(time.time() - t) / 60:.0f} min ago)" for t, p in found[:3])
+            return {"restored": [], "failed": [], "reason": f"no save() here; earlier servers of this folder left: {shown}"}
     return _repl._restore_state(_repl._user_ns, _paths(path)[0])
 
 
@@ -1182,7 +1200,7 @@ _NOISE = tuple(str(p) + "/" for p in {sys.prefix, sys.base_prefix, os.path.realp
 
 def _emit(**action) -> None:
     if "c" in action:
-        action["c"] = _masked(action["c"])
+        action["c"] = uhx_secrets.masked(action["c"])
     os.write(_act_fd, (json.dumps(action, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
 
 
