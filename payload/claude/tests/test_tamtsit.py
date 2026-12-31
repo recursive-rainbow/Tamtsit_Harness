@@ -1154,6 +1154,35 @@ class StateFolder(unittest.IsolatedAsyncioTestCase):
         finally:
             cleanup_state(cwd)
 
+    async def test_one_session_in_two_windows_loses_nothing(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-two-")
+        try:
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as a:
+                await run(a, "from_a = 'A'")
+                await asyncio.sleep(1.5)
+                async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as b:
+                    r = await run(b, "from_b = 'B'; from_a")
+                    self.assertIn("[session déjà ouverte dans une autre fenêtre", r)
+                    self.assertTrue(r.endswith("A"), r)  # starts from the same state
+                    await run(b, "print('B' * 50_000)")
+                    await run(a, "print('A' * 50_000)")
+                    self.assertEqual(await run(b, "set(last_output().strip())"), "{'B'}")
+                    self.assertEqual(await run(a, "set(last_output().strip())"), "{'A'}")
+                    await asyncio.sleep(6)
+                    await run(b, "import os; os._exit(1)")
+                    self.assertTrue((await run(b, "from_b")).endswith("B"))  # its own snapshot
+                    self.assertNotIn("fenêtre", await run(b, "1"))
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as c:
+                r = await run(c, "from_a, 'from_b' in globals()")
+                self.assertTrue(r.endswith("('A', False)"), r)
+                path = re.search(r"\[autre fenêtre de cette session: .*from_b.*(load\('[^']+'\))", r)[1]
+                await run(c, path)
+                self.assertEqual(await run(c, "from_b"), "B")
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as c:  # the lock is free, said once
+                self.assertNotIn("fenêtre", await run(c, "1"))
+        finally:
+            cleanup_state(cwd)
+
 
 class Vendored(unittest.TestCase):
     """uhx.py replaces private parts of rlm: a change there must be seen here, not in a session."""

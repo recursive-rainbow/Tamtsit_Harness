@@ -5,6 +5,7 @@
 import ast
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -262,7 +263,7 @@ def _set_aside() -> str:
     try:
         shutil.rmtree(prev, ignore_errors=True)
         prev.mkdir(mode=0o700)
-        for f in (SNAPSHOT, MANIFEST, SNAPSHOT.with_name(SNAPSHOT.name + ".shared"), SNAPSHOT_EXTRA):
+        for f in _state_files(SESSION_DIR):
             if f.exists():
                 os.link(f, prev / f.name)  # no copy: a snapshot replaces its files, it never writes into them
     except OSError as exc:
@@ -360,6 +361,54 @@ async def kill_orphan_kernels() -> None:
                 _killpg(pid)
     except (OSError, ValueError) as exc:
         print(f"orphan kernels: {exc!r}", file=sys.stderr)
+
+
+_claim: int | None = None  # descriptor of the session's lock file: the system frees it when this server dies
+
+
+def _state_files(folder: Path) -> list[Path]:
+    return [folder / n for n in ("state.snap", "state.manifest.json", "state.snap.shared", "state.extra.json")]
+
+
+async def claim_session() -> list[str]:
+    """Once per server, before its first kernel: the session's folder, or one of its own if another window has it. Returns what to say."""
+    global _claim, SESSION_DIR, SERVER_MARK, SNAPSHOT, MANIFEST, SNAPSHOT_EXTRA, OUTPUTS_DIR
+    if _claim is not None or not SESSION:
+        return []
+    main = SESSION_DIR
+    main.mkdir(exist_ok=True, mode=0o700)
+    _claim = os.open(main / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    for attempt in range(20):  # a server that is being replaced takes a moment to quit
+        try:
+            fcntl.flock(_claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            await asyncio.sleep(0.1)
+    else:
+        SESSION_DIR = main.with_name(f"{main.name}-{os.getpid()}-{uuid.uuid4().hex[:6]}")
+        SESSION_DIR.mkdir(mode=0o700)
+        SERVER_MARK = SESSION_DIR / SERVER_MARK.name
+        SNAPSHOT, MANIFEST, _, SNAPSHOT_EXTRA = _state_files(SESSION_DIR)
+        OUTPUTS_DIR = SESSION_DIR / OUTPUTS_DIR.name
+        for f in _state_files(main):
+            with contextlib.suppress(OSError):
+                os.link(f, SESSION_DIR / f.name)  # no copy: a snapshot replaces its files, it never writes into them
+        return ["[session déjà ouverte dans une autre fenêtre: celle-ci part du même état, puis garde ses variables à part. "
+                "À la reprise, c'est l'autre fenêtre qui est restaurée, avec la commande pour relire celle-ci.]"]
+    said = []
+    for d in sorted(main.parent.glob(f"{main.name}-*"), key=_mtime):
+        try:
+            snap = d / "state.snap"
+            if _in_use(d) or (d / "said").exists() or snap.stat().st_nlink > 1:  # still a link: that window changed nothing
+                continue
+            names = json.loads((d / "state.manifest.json").read_text()).get("savedNames", [])
+            (d / "said").touch(mode=0o600)
+        except (OSError, ValueError):
+            continue
+        if names:
+            said.append(f"[autre fenêtre de cette session: {', '.join(names[:12])}{'…' if len(names) > 12 else ''} (il y a {_age(time.time() - snap.stat().st_mtime)}); "
+                        f"load({str(snap)!r}) les relit et écrase les variables de même nom]")
+    return said
 
 
 def _in_use(folder: Path) -> bool:
@@ -481,6 +530,7 @@ class Kernel:
 
     async def start(self, crashed: bool = False, unrestorable: str = "") -> None:
         JOURNAL_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.notes.extend(await claim_session())
         SESSION_DIR.mkdir(exist_ok=True, mode=0o700)
         for d in (STATE_DIR.parent, STATE_DIR, SESSION_DIR):  # snapshots and outputs may hold secrets
             os.chmod(d, 0o700)
