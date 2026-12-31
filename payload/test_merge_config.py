@@ -47,5 +47,27 @@ class Permission(unittest.TestCase):
         self.check(self.merge("--yes", "--allow-py-run", settings={"model": "opus"})[0], True, True)
 
 
+class Writing(unittest.TestCase):
+    def test_a_failed_write_leaves_the_file_whole_and_links_and_modes_stay(self):
+        home = Path(tempfile.mkdtemp(prefix="merge-test-"))
+        (home / "dots").mkdir()
+        (home / ".claude").mkdir()
+        real = home / "dots/claude.json"
+        real.write_text('{"numStartups": 7}')
+        real.chmod(0o600)
+        (home / ".claude.json").symlink_to(real)
+        (home / "dots/claude.json.part").mkdir()  # the write cannot even start
+        r = subprocess.run([sys.executable, str(SCRIPT), str(home), "--yes"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(real.read_text(), '{"numStartups": 7}')
+        (home / "dots/claude.json.part").rmdir()
+        r = subprocess.run([sys.executable, str(SCRIPT), str(home), "--yes"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tamtsit", json.loads(real.read_text())["mcpServers"])
+        self.assertTrue((home / ".claude.json").is_symlink())
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([p.name for p in home.rglob("*.part")], [])
+
+
 if __name__ == "__main__":
     unittest.main()

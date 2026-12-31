@@ -7,6 +7,7 @@ Touches: ~/.claude.json (MCP server), ~/.claude/settings.json (permission, hook,
 ~/Library/Application Support/Claude/claude_desktop_config.json (MCP server for the Desktop chat). Shows each change and asks before writing.
 """
 import json
+import os
 import shutil
 import sys
 import time
@@ -45,7 +46,13 @@ def save(path: Path, data: dict, changes: list[str], agreed: bool = False) -> No
         return
     if path.exists() and not Path(f"{path}.bak-{stamp}").exists():  # settings.json is written twice: keep the original
         shutil.copy2(path, f"{path}.bak-{stamp}")
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    real = Path(os.path.realpath(path))  # a link to a dotfiles folder stays one
+    part = real.with_name(f"{real.name}.part")
+    part.touch(mode=0o600)
+    part.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    if real.exists():
+        shutil.copymode(real, part)
+    os.replace(part, real)  # at once: a cut leaves the old file or the new one, never half of it
     print(f"  écrit (sauvegarde: {path.name}.bak-{stamp})" if Path(f"{path}.bak-{stamp}").exists() else "  écrit")
 
 
