@@ -713,6 +713,37 @@ open('b.txt').read(), [n for n in os.listdir('.') if 'b.txt' in n]""")
             self.assertIn("deux/m.py`**", await run(s, f"t = await cg('gamma_ray', cwd={str(d)!r}, limit=None); t[t.index('deux/m.py`**') - 40:][:80]"))
             self.assertIn("no file of the answer is under", await run(s, f"await cg('gamma_ray', cwd={str(d)!r}, within='trois')"))
 
+    @unittest.skipUnless(shutil.which("codegraph"), "codegraph not installed")
+    async def test_cg_answers_for_the_open_project_and_finds_plain_text(self):
+        d = Path(os.path.realpath(tempfile.mkdtemp(prefix="uhx-cg3-")))
+        for sub in ("un", "deux"):  # two copies of a project in one index
+            (d / sub / ".git").mkdir(parents=True)
+            (d / sub / "m.py").write_text("def gamma_ray():\n    return delta_ray()\n\ndef delta_ray():\n    return 1\n")
+            (d / sub / "go.sh").write_text(f"SHARED_FILES=(a b)  # {sub}\n" + "echo $SHARED_FILES\n" * 30)
+            (d / sub / ".env").write_text("SHARED_FILES=sk-from-env\n")
+        (d / "deux" / "only.py").write_text("def only_there(): return 2\n")
+        subprocess.run(["codegraph", "init", str(d)], check=True, capture_output=True)
+        hide = "import shutil; real = shutil.which; shutil.which = lambda n, *a, **k: None if n == 'rg' else real(n, *a, **k)"
+        for engine in ["grep"] + ["rg"] * bool(shutil.which("rg")):
+            async with server() as s:
+                await run(s, f"import os; os.chdir({str(d / 'un')!r})" + (f"\n{hide}" if engine == "grep" else ""))
+                r = await run(s, "await cg('gamma_ray')")
+                self.assertIn("un/m.py`**", r)
+                self.assertNotIn("deux/m.py`**", r)
+                self.assertIn("also in: deux/m.py", r)
+                self.assertNotIn("(deux/", r)  # nor in the summary
+                self.assertIn("deux/only.py`**", await run(s, "await cg('only_there')"))  # wider when the project has nothing
+                self.assertIn("deux/m.py`**", await run(s, "await cg('gamma_ray', within='deux')"))
+                r = await run(s, "await cg('SHARED_FILES')")  # a shell script is not in the index
+                self.assertIn("un/go.sh:1:SHARED_FILES=(a b)", r)
+                self.assertNotIn("def gamma_ray", r)
+                self.assertNotIn("sk-from-env", r)
+                self.assertLess(len(r), 1500)
+                r = await run(s, "await cg('gamma_ray SHARED_FILES')")
+                self.assertTrue("un/go.sh:1:" in r and "un/m.py`**" in r, r)
+                self.assertIn("nowhere in un: zeta_none", await run(s, "await cg('zeta_none')"))
+                self.assertNotIn("nowhere", await run(s, "await cg('how does the ray work')"))
+
 
 class KernelCare(unittest.IsolatedAsyncioTestCase):
     async def test_commands_do_not_see_the_kernel_modules(self):

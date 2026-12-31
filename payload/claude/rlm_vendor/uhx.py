@@ -423,11 +423,39 @@ async def _cg_sync(root: Path) -> bool:
 
 
 _CG_FILE = re.compile(r"^\*\*`([^`\n]*[./][^`\n]*)`\*\* — ", re.M)
+_CG_DEF = re.compile(r"^\*\*`[^`\n]+`\*\* \([^)\n]*\) — defined at ", re.M)  # opens the part of a file when one name is asked for
+_CG_SKIP = (".git", ".codegraph", "node_modules", ".venv", "venv", "__pycache__")
+
+
+def _cg_project(root: Path, start: str | None) -> str:
+    """The repository we are in, when the index covers a folder of several: its path in the index, or ''."""
+    cur = Path(start or os.getcwd()).resolve()
+    return next((str(d.relative_to(root)) for d in (cur, *cur.parents) if d != root and root in d.parents and (d / ".git").exists()), "")
+
+
+def _cg_names(query: str) -> list[str]:
+    """The words of the query that can only be names of code: with an underscore, inner capitals or all in capitals."""
+    return [t for t in dict.fromkeys(re.findall(r"[A-Za-z_]\w{2,}", query)) if "_" in t or re.search(r"[a-z][A-Z]", t) or (t.isupper() and len(t) > 3)]
+
+
+async def _cg_text(names: list[str], root: Path, place: str) -> dict[str, list[str]]:
+    """Lines of the files under root/place with these names: what the index does not hold (scripts, settings, documents)."""
+    words = " ".join(f"-e {shlex.quote(n)}" for n in names)
+    where = shlex.quote(f"./{place}" if place else ".")
+    if shutil.which("rg"):
+        skip = " ".join(f"-g '!{d}'" for d in _CG_SKIP)
+        cmd = f"rg -n --no-heading --color never --hidden --no-ignore-vcs -F -w -m 5 {skip} -g '!.env*' {words} {where}"
+    else:
+        cmd = f"grep -rnIFw -m 5 {' '.join(f'--exclude-dir={d}' for d in _CG_SKIP)} --exclude='.env*' {words} {where}"
+    res = await _bash(_wrap(f"{cmd} 2>/dev/null | head -n 300 | cut -c1-250", str(root), None), timeout=20)
+    lines = [uhx_secrets.masked(line.removeprefix("./")) for line in _lines(res.output)]
+    return {n: [line for line in lines if re.search(rf"(?<!\w){n}(?!\w)", line.split(":", 2)[-1])][:8] for n in names}
 
 
 async def cg(query: str, cwd: str | None = None, timeout: float = 30.0, within: str | None = None, limit: int | None = 9000) -> str:
-    """CodeGraph `explore` text for `query`: only the files under `within` (relative to the index) if given, and whole
-    files up to `limit` characters (None: everything). Empty-handed message if no .codegraph/ index."""
+    """CodeGraph `explore` text for `query`: only the files under `within` (relative to the index) if given, else those of the
+    project we are in if it has any, and whole files up to `limit` characters (None: everything). A name that this code does not
+    hold is searched in the text of all files. Empty-handed message if no .codegraph/ index."""
     root = _codegraph_root(cwd)
     if root is None:
         return "[no .codegraph/ index found in current or parent directories]"
@@ -437,20 +465,36 @@ async def cg(query: str, cwd: str | None = None, timeout: float = 30.0, within: 
     if not res.ok:
         return f"{stale}[codegraph error rc={res.returncode}]\n{res.tail(40)}"
     text, marks = res.stdout, list(_CG_FILE.finditer(res.stdout))
-    if not marks:
-        return f"{stale}[index: {root}]\n{text}"
-    end = text.find("\n**Not shown above", marks[-1].start())
-    ends = [m.start() for m in marks[1:]] + [end if end >= 0 else len(text)]
-    files = [(m[1], text[m.start():stop].rstrip() + "\n") for m, stop in zip(marks, ends)]
-    head, tail = text[:marks[0].start()], text[ends[-1]:]
+    end = text.find("\n**Not shown above", marks[-1].start()) if marks else 0
+    starts = [max([m.start() for m in _CG_DEF.finditer(text, last, mark.start())] or [mark.start()])
+              for last, mark in zip([0] + [m.end() for m in marks], marks)]
+    ends = starts[1:] + [end if end >= 0 else len(text)]
+    files = [(m[1], text[start:stop].rstrip() + "\n") for m, start, stop in zip(marks, starts, ends)]
+    head, tail = (text[:starts[0]], text[ends[-1]:]) if marks else (text, "")
+    project = os.path.normpath(os.path.relpath(within, root) if os.path.isabs(within) else within) if within else _cg_project(root, cwd)
+    own = [(p, body) for p, body in files if p == project or p.startswith(project + "/")] if project else files
+    if within and marks and not own:
+        return f"{stale}[index: {root}; no file of the answer is under {project}: {', '.join(m[1] for m in marks)}]"
+    also = ""
     if within:
-        prefix = os.path.normpath(os.path.relpath(within, root) if os.path.isabs(within) else within)
-        files = [(p, body) for p, body in files if p == prefix or p.startswith(prefix + "/")]
-        head, tail = "", ""
-        if not files:
-            return f"{stale}[index: {root}; no file of the answer is under {prefix}: {', '.join(m[1] for m in marks)}]"
+        files, head, tail = own, "", ""
+    elif own and len(own) < len(files):  # the copies of a project say the same thing again
+        others = list(dict.fromkeys(p for p, _ in files if not p.startswith(project + "/")))
+        also = f"[also in: {', '.join(others[:6])}{'…' if len(others) > 6 else ''}; to see one: within=path]\n"
+        files, tail = own, ""
+        head = "\n".join(dict.fromkeys(line for line in head.split("\n") if not (m := re.match(r"- `[^`]+` \(([^():]+/[^():]+):\d+\)", line))
+                                       or m[1].startswith(project + "/")))
+    missing = [n for n in _cg_names(query) if not any(re.search(rf"(?<!\w){n}(?!\w)", body) for _, body in files)]
+    found = await _cg_text(missing, root, project) if missing else {}
+    plain = "".join(f"[{n}: not shown by CodeGraph, found as text in {project or root}]\n" + "\n".join(lines) + "\n" for n, lines in found.items() if lines)
+    if nowhere := [n for n, lines in found.items() if not lines]:
+        plain += f"[nowhere in {project or root}: {', '.join(nowhere)}]\n"
+    if missing and not [w for w in query.split() if w not in missing and "." not in w]:
+        return f"{stale}[index: {root}]\n{plain}"  # only names, none of which this code holds: it would be about something else
+    if not files:
+        return f"{stale}[index: {root}]\n{plain}{text}"
     folders = dict.fromkeys(os.path.dirname(p) or "." for p, _ in files)
-    out, left = [f"{stale}[index: {root}; code of: {', '.join(folders)}]\n{head}"], []
+    out, left = [f"{stale}[index: {root}; code of: {', '.join(folders)}]\n{also}{plain}{head}"], []
     room = float("inf") if limit is None else limit - len(out[0])
     for i, (p, body) in enumerate(files):
         if len(body) > room and (i or len(files) > 1 and room < 2000):
