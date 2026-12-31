@@ -1,0 +1,4 @@
+# Profile: tables and numbers. After a change, from this folder:
+# uv pip compile requirements-data.in -c requirements-core.txt -c requirements-documents.txt --universal --python-version 3.14 --generate-hashes -o requirements-data.txt
+numpy==2.5.5
+polars==2.2.0

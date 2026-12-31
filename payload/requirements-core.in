@@ -1,0 +1,4 @@
+# What py_run needs. After a change, from this folder:
+# uv pip compile requirements-core.in --universal --python-version 3.14 --generate-hashes -o requirements-core.txt
+mcp==2.3.0
+dill==0.4.1

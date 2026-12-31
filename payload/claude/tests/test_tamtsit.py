@@ -6,6 +6,7 @@ Run:  cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest -v test_t
 import asyncio
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -1609,6 +1610,17 @@ class Waiting(unittest.IsolatedAsyncioTestCase):
 
 
 class Tracebacks(unittest.IsolatedAsyncioTestCase):
+    async def test_a_missing_module_says_how_to_do_without_installing(self):
+        async with server() as s:
+            r = await run(s, "import zz_absent.part")
+            self.assertIn("ModuleNotFoundError", r)
+            self.assertIn("[module absent: zz_absent.", r)
+            self.assertIn("uv run --no-project --with", r)
+            self.assertNotIn("[module absent", await run(s, "import zz_absent"))  # said once
+            self.assertNotIn("[module absent", await run(s, "import json.zz_part"))  # the package is there
+            r = await run(s, "raise ModuleNotFoundError(\"No module named 'polars'\", name='polars')")
+            self.assertIn("install.sh --with documents,data", r)
+
     async def test_names_left_undefined_by_an_error_are_listed(self):
         async with server() as s:
             r = await run(s, "a = 1\n1/0\ndef fam(x):\n    inner = 1\n    return x\nclass Kls: pass\nimport os.path as osp\nb, (c, *d) = 1, (2, 3)\nfor i in []:\n    z = 1\na = 2")
@@ -1703,6 +1715,7 @@ w.close()
 """
 
 
+@unittest.skipUnless(importlib.util.find_spec("pymupdf"), "documents profile not installed")
 class Documents(unittest.IsolatedAsyncioTestCase):
     """PDF/PPTX work stays inside the REPL: the document goes into variables, only a short answer comes back."""
 
@@ -1752,6 +1765,7 @@ law = pdf('law.pdf', [filler, 'Article 14. Le client peut contester une facture 
 """
 
 
+@unittest.skipUnless(importlib.util.find_spec("pymupdf"), "documents profile not installed")
 class Passages(unittest.IsolatedAsyncioTestCase):
     """Extracts of documents: right page, nothing hidden (no result, list cut, page without text)."""
 

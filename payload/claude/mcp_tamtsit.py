@@ -6,6 +6,7 @@ import ast
 import asyncio
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -84,6 +85,8 @@ Lines in French between square brackets (`[bash terminé] ...`) in a `py_run` ou
 - Run programs with `bash()`, not `subprocess`; a project through its own environment (`uv run`, `.venv/bin/python`).
 - Documents: `pymupdf`, `pymupdf4llm.to_markdown(doc, use_ocr=False)` and `pptx` import here; print only the passages you need. \
 Check slides with `deckcraft-cli render deck.pptx --all --scale 1 OUTDIR`."""
+if importlib.util.find_spec("pymupdf") is None:  # installed without the documents profile
+    INSTRUCTIONS = INSTRUCTIONS[:INSTRUCTIONS.index("\n- Documents:")]
 
 
 class Server(MCPServer):
@@ -1030,6 +1033,22 @@ def _not_run(code: str, entries: list[str]) -> str:
     return f"[arrêt ligne {line}: la suite n'a pas été exécutée, dont: {', '.join(names[:12])}{more}]"
 
 
+IN_PROFILE = {"pymupdf", "pymupdf4llm", "pptx", "numpy", "polars"}  # what install.sh --with documents,data installs
+ABSENT = re.compile(r"No module named '([^'.]+)'")
+_absent_said: set[str] = set()
+
+
+def _absent(error: dict) -> str:
+    """Said once per module: how to use it without installing anything. With a dot in the name, its package is there."""
+    m = ABSENT.fullmatch(str(error.get("evalue"))) if error.get("ename") == "ModuleNotFoundError" else None
+    if not m or m[1] in _absent_said:
+        return ""
+    _absent_said.add(m[1])
+    profile = ", ou l'utilisateur peut l'ajouter à py_run: ./install.sh --with documents,data" if m[1] in IN_PROFILE else ""
+    return (f"[module absent: {m[1]}. S'il vient de PyPI, sans rien installer: bash('uv run --no-project --with PAQUET python script.py'), "
+            f"le nom du paquet peut différer de celui du module{profile}. S'il est au projet, prends l'environnement du projet.]")
+
+
 def _unrepr(text: str) -> str:
     """Show a str result as its text, not its repr (no quotes, real newlines)."""
     if text[:1] in ("'", '"') and len(text) > 2:
@@ -1109,6 +1128,8 @@ def _format(ex: Execution, flag: str, timeout: float, code: str) -> str:
         parts.append(tb or f"{ex.error.get('ename')}: {ex.error.get('evalue')}")
         if missing := _not_run(code, ex.error.get("traceback") or []):
             parts.append(missing)
+        if absent := _absent(ex.error):
+            parts.append(absent)
     if notice := KERNEL.refusal_notice("\n".join(parts)):
         parts.append(notice)
     if not ex.memory and (notice := KERNEL.memory_notice()):

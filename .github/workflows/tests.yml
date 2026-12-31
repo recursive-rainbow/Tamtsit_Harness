@@ -11,9 +11,10 @@ jobs:
       - uses: actions/checkout@v7
       - run: brew install python@3.14 uv
       - run: uv venv --python "$(brew --prefix python@3.14)/bin/python3.14" "$RUNNER_TEMP/venv"
-      - run: uv pip install --require-hashes --python "$RUNNER_TEMP/venv/bin/python" -r payload/requirements.txt
+      - run: uv pip install --require-hashes --python "$RUNNER_TEMP/venv/bin/python" -r payload/requirements-core.txt -r payload/requirements-documents.txt -r payload/requirements-data.txt
       - run: bash -n install.sh
       - run: '"$RUNNER_TEMP/venv/bin/python" payload/test_merge_config.py'
+      - run: '"$RUNNER_TEMP/venv/bin/python" payload/test_requirements.py'
       # Without CodeGraph nor deckcraft: their tests are skipped. CI=true relaxes the speed limits.
       - run: '"$RUNNER_TEMP/venv/bin/python" -m unittest -v test_tamtsit'
         working-directory: payload/claude/tests
