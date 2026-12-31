@@ -5,6 +5,7 @@
 import ast
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -50,25 +51,40 @@ ACTIONS = STATE_DIR / f"actions-{os.getpid()}.jsonl"  # written by the kernel (u
 ACTIVITY_LOG = Path(os.environ.get("UHX_LOG") or HOME / ".claude" / "state" / "py_run-activity.jsonl")
 LIVE_MEMORY = ACTIVITY_LOG.with_name(f"py_run-memory-{SESSION}.json")  # only while a cell runs
 
+WRONG_SETTINGS: list[str] = []  # said at the first call: a typo must not keep the server from starting
+
+
+def _setting(name: str, default: float, kind=int) -> float:
+    """A number of the environment, 0 or more; the default if it is not one."""
+    text = os.environ.get(name) or str(default)
+    try:
+        if 0 <= (value := kind(text)) < 1e9:
+            return value
+    except ValueError:
+        pass
+    WRONG_SETTINGS.append(f"{name}={text!r} ({default})")
+    return default
+
+
 # context-mode's PostToolUse hook replaces any MCP result over CTX_REPLACE_TRIGGER_BYTES (default 4096, measured
 # JSON-escaped) with a ctx_search pointer: stay under it so the model always gets the text itself.
-OUTPUT_BUDGET = max(100, int(os.environ.get("CTX_REPLACE_TRIGGER_BYTES") or 4096) - 300)  # 100: room for the shortest notice
+OUTPUT_BUDGET = max(100, _setting("CTX_REPLACE_TRIGGER_BYTES", 4096) - 300)  # 100: room for the shortest notice
 LINE_SNAP = 200  # a truncated output is cut at a line end found within this many chars
 PREVIEW_BUDGET = min(5000, OUTPUT_BUDGET)  # an output that does not fit is cut to this: 93 times out of 97 the rest was never read
 CAPTURE_HEAD = 1_000_000  # chars of a cell's output kept in memory (head + tail)
 CAPTURE_TAIL = 1_000_000
 BOOT_TIMEOUT = 30.0
-INTERRUPT_GRACE = float(os.environ.get("REPL_INTERRUPT_GRACE", "5"))
+INTERRUPT_GRACE = _setting("REPL_INTERRUPT_GRACE", 5, float)
 SNAPSHOT_MIN_INTERVAL = 5.0
 SNAPSHOT_COST_FACTOR = 10  # wait at least 10x the last snapshot's duration: at most ~10 % of the time goes to snapshots
-SNAPSHOT_TIMEOUT = float(os.environ.get("REPL_SNAPSHOT_TIMEOUT", "30"))
+SNAPSHOT_TIMEOUT = _setting("REPL_SNAPSHOT_TIMEOUT", 30, float)
 SESSION_DIR_MAX_AGE = 7 * 86400
-STATE_LIMIT = int(os.environ.get("REPL_STATE_LIMIT_MB", "1024")) << 20  # all sessions together; 0: no limit
+STATE_LIMIT = _setting("REPL_STATE_LIMIT_MB", 1024) << 20  # all sessions together; 0: no limit
 RESTORE_MAX_AGE = SESSION_DIR_MAX_AGE
 MAX_TIMEOUT = 1800.0
 ORPHAN_GRACE = 5.0
-MEMORY_WARN = int(os.environ.get("REPL_MEMORY_WARN_MB", "1536")) << 20  # 0: never
-MEMORY_LIMIT = int(os.environ.get("REPL_MEMORY_LIMIT_MB", "3072")) << 20  # 0: no limit
+MEMORY_WARN = _setting("REPL_MEMORY_WARN_MB", 1536) << 20  # 0: never
+MEMORY_LIMIT = _setting("REPL_MEMORY_LIMIT_MB", 3072) << 20  # 0: no limit
 MEMORY_CEILING = MEMORY_LIMIT + MEMORY_LIMIT // 6  # the kernel is restarted over it, in a cell or between two; it never moves
 MEMORY_POLL = 0.25
 MEMORY_POLL_NEAR = 0.05  # over half the limit: 1 GB/s is common
@@ -262,7 +278,7 @@ def _set_aside() -> str:
     try:
         shutil.rmtree(prev, ignore_errors=True)
         prev.mkdir(mode=0o700)
-        for f in (SNAPSHOT, MANIFEST, SNAPSHOT.with_name(SNAPSHOT.name + ".shared"), SNAPSHOT_EXTRA):
+        for f in _state_files(SESSION_DIR):
             if f.exists():
                 os.link(f, prev / f.name)  # no copy: a snapshot replaces its files, it never writes into them
     except OSError as exc:
@@ -360,6 +376,54 @@ async def kill_orphan_kernels() -> None:
                 _killpg(pid)
     except (OSError, ValueError) as exc:
         print(f"orphan kernels: {exc!r}", file=sys.stderr)
+
+
+_claim: int | None = None  # descriptor of the session's lock file: the system frees it when this server dies
+
+
+def _state_files(folder: Path) -> list[Path]:
+    return [folder / n for n in ("state.snap", "state.manifest.json", "state.snap.shared", "state.extra.json", "state.snap.busy")]
+
+
+async def claim_session() -> list[str]:
+    """Once per server, before its first kernel: the session's folder, or one of its own if another window has it. Returns what to say."""
+    global _claim, SESSION_DIR, SERVER_MARK, SNAPSHOT, MANIFEST, SNAPSHOT_EXTRA, OUTPUTS_DIR
+    if _claim is not None or not SESSION:
+        return []
+    main = SESSION_DIR
+    main.mkdir(exist_ok=True, mode=0o700)
+    _claim = os.open(main / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    for attempt in range(20):  # a server that is being replaced takes a moment to quit
+        try:
+            fcntl.flock(_claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            await asyncio.sleep(0.1)
+    else:
+        SESSION_DIR = main.with_name(f"{main.name}-{os.getpid()}-{uuid.uuid4().hex[:6]}")
+        SESSION_DIR.mkdir(mode=0o700)
+        SERVER_MARK = SESSION_DIR / SERVER_MARK.name
+        SNAPSHOT, MANIFEST, _, SNAPSHOT_EXTRA, _ = _state_files(SESSION_DIR)
+        OUTPUTS_DIR = SESSION_DIR / OUTPUTS_DIR.name
+        for f in _state_files(main):
+            with contextlib.suppress(OSError):
+                os.link(f, SESSION_DIR / f.name)  # no copy: a snapshot replaces its files, it never writes into them
+        return ["[session déjà ouverte dans une autre fenêtre: celle-ci part du même état, puis garde ses variables à part. "
+                "À la reprise, c'est l'autre fenêtre qui est restaurée, avec la commande pour relire celle-ci.]"]
+    said = []
+    for d in sorted(main.parent.glob(f"{main.name}-*"), key=_mtime):
+        try:
+            snap = d / "state.snap"
+            if _in_use(d) or (d / "said").exists() or snap.stat().st_nlink > 1:  # still a link: that window changed nothing
+                continue
+            names = json.loads((d / "state.manifest.json").read_text()).get("savedNames", [])
+            (d / "said").touch(mode=0o600)
+        except (OSError, ValueError):
+            continue
+        if names:
+            said.append(f"[autre fenêtre de cette session: {', '.join(names[:12])}{'…' if len(names) > 12 else ''} (il y a {_age(time.time() - snap.stat().st_mtime)}); "
+                        f"load({str(snap)!r}) les relit et écrase les variables de même nom]")
+    return said
 
 
 def _in_use(folder: Path) -> bool:
@@ -481,6 +545,10 @@ class Kernel:
 
     async def start(self, crashed: bool = False, unrestorable: str = "") -> None:
         JOURNAL_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.notes.extend(await claim_session())
+        if WRONG_SETTINGS:
+            self.notes.append(f"[réglages ignorés, un nombre positif est attendu (valeur utilisée): {', '.join(WRONG_SETTINGS)}]")
+            WRONG_SETTINGS.clear()
         SESSION_DIR.mkdir(exist_ok=True, mode=0o700)
         for d in (STATE_DIR.parent, STATE_DIR, SESSION_DIR):  # snapshots and outputs may hold secrets
             os.chmod(d, 0o700)
@@ -571,6 +639,8 @@ class Kernel:
             why = sk["reason"].split(":")[0]
             lost[sk["name"]] = "trop volumineuse" if "size cap" in sk["reason"] else "contient un secret" if why == "HoldsSecret" else why
         extra = ""
+        if ex.extra.get("cut"):
+            extra = "\n[sauvegarde interrompue par l'arrêt: les valeurs sont les dernières, mais les liens entre variables et le dossier courant sont à vérifier]"
         for key, said in (("copies", "objets partagés revenus en copies, liens à refaire"), ("unsearched", "liens non vérifiés (plus de 200000 objets)")):
             if linked := ex.extra.get(key):
                 extra += f"\n[{said}: {', '.join(linked[:12])}{'…' if len(linked) > 12 else ''}]"

@@ -285,6 +285,10 @@ def _restore_state(ns, path, *args, **kwargs):
     result = _dill_restore_state(ns, path, *args, **kwargs)
     if result.get("restored"):
         path = Path(path)
+        busy = Path(f"{path}.busy")
+        if busy.exists() and path.stat().st_mtime_ns >= busy.stat().st_mtime_ns:  # a new snapshot, with files of the previous one
+            result["cut"] = True
+            return result
         manifest = path.with_name("state.manifest.json") if path.name == "state.snap" else Path(f"{path}.manifest.json")
         result.update(_restore_groups(path.with_name(path.name + ".shared"), manifest, ns, result["restored"]))
     return result
@@ -306,6 +310,11 @@ def _snapshot_state(ns, *args, **kwargs):
     # A function is saved with the globals it uses: without the secret ones, which it finds again in the namespace.
     dill.detect.globalvars = lambda *a, **k: {n: v for n, v in globalvars(*a, **k).items() if n not in hidden}
     _parts = []
+    busy = Path(args[1] + ".busy")  # there until the last file is written: a kernel killed in between leaves files of two states
+    try:
+        _write_private(busy, b"")
+    except OSError:
+        pass  # the snapshot will say why
     try:
         with warnings.catch_warnings():  # what is not saved is named at the next restart
             warnings.simplefilter("ignore")
@@ -324,6 +333,8 @@ def _snapshot_state(ns, *args, **kwargs):
         _class_blobs.clear()
     if "error" not in result and os.path.basename(args[1]) == "state.snap":
         _save_extra(Path(args[1]).with_name("state.extra.json"), ns)
+    if "error" not in result:
+        busy.unlink(missing_ok=True)
     return result
 
 
@@ -408,13 +419,13 @@ _cg_synced: dict[Path, float] = {}  # root -> start of its last successful sync
 
 async def _cg_sync(root: Path) -> bool:
     """Index the files as they are now. Parallel callers share a sync, if it started after they asked."""
-    asked = time.monotonic()
+    asked = time.monotonic()  # one parser: 40 % less memory at the peak of a large update, a little slower
     async with _cg_lock:
         for attempt in range(4):
             if _cg_synced.get(root, 0.0) >= asked:
                 return True
             started = time.monotonic()
-            res = await _bash(_wrap("codegraph sync -q", str(root), None), timeout=60)
+            res = await _bash(_wrap("CODEGRAPH_PARSE_WORKERS=${CODEGRAPH_PARSE_WORKERS:-1} codegraph sync -q", str(root), None), timeout=60)
             if res.exit_code == 0:
                 _cg_synced[root] = started
                 return True
@@ -1001,9 +1012,9 @@ def _fold(text: str) -> tuple[str, array | None]:
 
 
 def _word_pattern(word: str) -> re.Pattern:
-    """Start of a word, whatever the line breaks and hyphenation: "contest" finds "contes-\ntation"."""
+    """Start of a word, whatever the line breaks and hyphenation: "contest" finds "contes-\ntation", on two pages too."""
     parts = _fold(word)[0].split()
-    body = r"\s+".join("(?:-\n|\xad\n?)?".join(map(re.escape, p)) for p in parts)
+    body = r"\s+".join("(?:-\n{1,2}|\xad\n{0,2})?".join(map(re.escape, p)) for p in parts)
     first, last = parts[0][0], parts[-1][-1]
     return re.compile((r"(?<!\w)" if first.isascii() and first.isalnum() else "") + body + (r"(?!\d)" if last.isdigit() else ""))
 

@@ -132,7 +132,7 @@ Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash`
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
 - **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go, redémarrage du noyau à 3,5 Go, même entre deux appels. C'est un relevé régulier, pas une limite imposée par le système : un dépassement bref reste possible.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **144 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **149 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
@@ -248,7 +248,7 @@ payload/
 Lancer les tests après installation :
 
 ```bash
-cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest test_tamtsit
+cd ~/.claude/tests && ~/.claude/repl-venv/bin/python parallel.py
 ```
 
 Ou depuis un clone, sans rien installer dans `~/.claude` (c'est ce que fait la CI) :

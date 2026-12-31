@@ -1,9 +1,11 @@
 """End-to-end tests for ../mcp_tamtsit.py (host) + vendored rlm kernel, over real MCP stdio.
 
 Run:  cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest -v test_tamtsit
-      or, in a clone, from payload/claude/tests with any environment that has payload/requirements.txt
+      or, in a clone, from payload/claude/tests with any environment that has the packages of payload/requirements-*.txt
+All of it, faster:  python parallel.py    Some classes:  python parallel.py Memory Files
 """
 import asyncio
+import atexit
 import contextlib
 import hashlib
 import importlib.util
@@ -29,7 +31,22 @@ ROOT = Path(__file__).resolve().parent.parent  # the copy next to these tests: ~
 SRV = str(ROOT / "mcp_tamtsit.py")
 SLOW = 4 if os.environ.get("CI") else 1  # shared machines: the speed limits below are for a quiet Mac
 os.environ.pop("NO_COLOR", None)  # set in a py_run kernel: would hide what the server must set itself
-os.environ["UHX_LOG"] = os.path.join(tempfile.mkdtemp(prefix="uhx-log-"), "log.jsonl")  # never the user's real journal
+# Everything the tests write goes there, removed at the end: never the user's real state nor journal.
+TMP = Path(os.path.realpath(tempfile.mkdtemp(prefix="uhx-tests-")))
+tempfile.tempdir = os.environ["TMPDIR"] = str(TMP)
+(TMP / "home").mkdir()
+(TMP / "home/.local").symlink_to(Path.home() / ".local")  # deckcraft-cli finds its program there
+os.environ["HOME"] = str(TMP / "home")
+os.environ["UHX_LOG"] = str(TMP / "log.jsonl")
+
+
+@atexit.register
+def leave_nothing():
+    for _ in range(20):  # a kernel that is quitting may still write its last snapshot
+        shutil.rmtree(TMP, ignore_errors=True)
+        if not TMP.exists():
+            break
+        time.sleep(.25)
 
 
 def text(r):
@@ -247,6 +264,19 @@ class Resilience(unittest.IsolatedAsyncioTestCase):
             self.assertLess(time.monotonic() - t, 6)
             self.assertIn("[timeout]", r)
             self.assertEqual(await run(s, "keep"), "8")
+
+    async def test_a_cell_whose_kernel_dies_never_runs_twice(self):
+        """The host sends a cell again when the pipe is closed: only if the kernel cannot have read all of it."""
+        async def deaths(kill):
+            async with server() as s:
+                for i, size in enumerate((0, 70_000, 700_000)):  # under and over what a pipe holds
+                    await run(s, f"import os; os.getpid()\n{kill}")
+                    r = await run(s, f"import os\nwith open('n{i}', 'a') as f: f.write('x')\n" + "#" * size + "\nos._exit(1)")
+                    self.assertIn("noyau terminé pendant l'exécution", r)  # said, whether or not it had time to run
+                    done = Path(s.cwd) / f"n{i}"
+                    self.assertIn(done.read_text() if done.exists() else "", ("", "x"), (kill, size))
+        # alive when the cell arrives; dead just before, once the host has seen it or not
+        await asyncio.gather(deaths(""), deaths("import threading; threading.Timer(.02, os._exit, (1,)).start()"), deaths("os._exit(1)"))
 
     async def test_swallowing_except_and_sync_sleep(self):
         async with server() as s:
@@ -1154,6 +1184,56 @@ class StateFolder(unittest.IsolatedAsyncioTestCase):
         finally:
             cleanup_state(cwd)
 
+    async def test_one_session_in_two_windows_loses_nothing(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-two-")
+        try:
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as a:
+                await run(a, "from_a = 'A'")
+                await asyncio.sleep(1.5)
+                async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as b:
+                    r = await run(b, "from_b = 'B'; from_a")
+                    self.assertIn("[session déjà ouverte dans une autre fenêtre", r)
+                    self.assertTrue(r.endswith("A"), r)  # starts from the same state
+                    await run(b, "print('B' * 50_000)")
+                    await run(a, "print('A' * 50_000)")
+                    self.assertEqual(await run(b, "set(last_output().strip())"), "{'B'}")
+                    self.assertEqual(await run(a, "set(last_output().strip())"), "{'A'}")
+                    await asyncio.sleep(6)
+                    await run(b, "import os; os._exit(1)")
+                    self.assertTrue((await run(b, "from_b")).endswith("B"))  # its own snapshot
+                    self.assertNotIn("fenêtre", await run(b, "1"))
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as c:
+                r = await run(c, "from_a, 'from_b' in globals()")
+                self.assertTrue(r.endswith("('A', False)"), r)
+                path = re.search(r"\[autre fenêtre de cette session: .*from_b.*(load\('[^']+'\))", r)[1]
+                await run(c, path)
+                self.assertEqual(await run(c, "from_b"), "B")
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="two") as c:  # the lock is free, said once
+                self.assertNotIn("fenêtre", await run(c, "1"))
+        finally:
+            cleanup_state(cwd)
+
+    async def test_a_save_cut_short_never_mixes_two_states(self):
+        async def cut(n, after):
+            async with server() as s:
+                await run(s, "import os; os.mkdir('un'); os.mkdir('deux'); os.chdir('un'); v = 1; a = [1]; b = {'k': a}")
+                await asyncio.sleep(1.5)
+                await run(s, "import os\nos.chdir('../deux'); v = 2; a = [2]; b = {'k': a}\n_real, _seen = os.replace, []\n"
+                             "def _cut(x, y, *k):\n    if not str(y).endswith('.busy'): _seen.append(y)\n"
+                             f"    if len(_seen) == {n} and not {after}: os.kill(os.getpid(), 9)\n    _real(x, y, *k)\n"
+                             f"    if len(_seen) == {n} and {after}: os.kill(os.getpid(), 9)\nos.replace = _cut")
+                await asyncio.sleep(6)
+                r = await run(s, "import os; print((v, a, b['k'])); print(b['k'] is a and os.path.basename(os.getcwd()) == {1: 'un', 2: 'deux'}[v])")
+                values, linked = r.splitlines()[-2:]
+                self.assertIn("noyau redémarré", r, (n, after))
+                self.assertIn(values, ("(1, [1], [1])", "(2, [2], [2])"), (n, after))
+                self.assertTrue(linked == "True" or "[sauvegarde interrompue" in r, (n, after, r))
+                self.assertEqual("[sauvegarde interrompue" in r, values.startswith("(2"), (n, after))
+                await asyncio.sleep(5.5)  # a complete one follows
+                await run(s, "import os; os._exit(1)")
+                self.assertNotIn("sauvegarde interrompue", await run(s, "1"))
+        await asyncio.gather(*[cut(n, after) for n in (1, 2, 3) for after in (0, 1)], cut(5, 0))
+
 
 class Vendored(unittest.TestCase):
     """uhx.py replaces private parts of rlm: a change there must be seen here, not in a session."""
@@ -1322,6 +1402,15 @@ class SafeStart(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((d / "prev").stat().st_mode & 0o777, 0o700)
         finally:
             cleanup_state(cwd)
+
+    async def test_a_wrong_setting_is_said_and_ignored(self):
+        async with server(REPL_MEMORY_LIMIT_MB="3 Go", REPL_SNAPSHOT_TIMEOUT="nan", REPL_MEMORY_WARN_MB="-5", REPL_STATE_LIMIT_MB="") as s:
+            r = await run(s, "1+1")
+            self.assertTrue(r.endswith("2"), r)
+            for part in ("REPL_MEMORY_LIMIT_MB='3 Go' (3072)", "REPL_SNAPSHOT_TIMEOUT='nan' (30)", "REPL_MEMORY_WARN_MB='-5' (1536)"):
+                self.assertIn(part, r)
+            self.assertNotIn("REPL_STATE_LIMIT_MB", r)  # empty: not set
+            self.assertEqual(await run(s, "1+1"), "2")  # said once
 
     async def test_smallest_output_budgets_are_respected(self):
         for trigger in (0, 400, 430, 500, 700):
@@ -1851,6 +1940,13 @@ tracemalloc.start(); folded, where = uhx._fold(big); peak = tracemalloc.get_trac
 print(peak < 10 << 20, where[499_999:500_003] == type(where)(where.typecode, [499_999, 500_000, 500_000, 500_001]) if hasattr(where, "typecode") else peak >> 20)
 """)
             self.assertEqual(r, "[]\nTrue True")
+
+    async def test_word_hyphenated_across_two_pages(self):
+        async with server() as s:
+            r = await run(s, "import pymupdf\nd = pymupdf.open()\nfor t in ('il dépose une contes-', 'tation dans le délai', 'une autre page'): d.new_page().insert_text((50, 60), t)\n"
+                             "passages(d, 'contestation')")
+            self.assertIn("contestation 1", r)
+            self.assertIn("--- p. 1-2", r)
 
     async def test_result_can_be_looped_over(self):  # seen in real sessions: `for x in passages(...): print(x)`
         async with server() as s:
