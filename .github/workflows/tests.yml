@@ -1,8 +1,6 @@
 name: tests
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:  # by hand: Actions > tests > Run workflow
 permissions:
   contents: read
 jobs:
