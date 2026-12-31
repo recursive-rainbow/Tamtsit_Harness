@@ -42,7 +42,7 @@ from rlm import variables as _variables
 from rlm.bash import BashHandle as _BashHandle
 from rlm.bash import bash as _bash
 
-__all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait", "passages", "papers"]
+__all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "memory", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait", "passages", "papers"]
 
 # This process has read them at start: they are not for the commands it runs, where `uhx` and `rlm` would hide a project's own.
 os.environ.pop("MallocLargeCache", None)
@@ -476,6 +476,30 @@ def state() -> str:
         shown = uhx_secrets.masked(f"{row['name']}={extra}")[len(row["name"]) + 1:] if row.get("value") else extra
         lines.append(f"- {row['name']}: {row['type']} {shown}".rstrip())
     return "\n".join(lines) or "No user variables yet."
+
+
+def memory(top: int = 5) -> str:
+    """Memory of this server now, the kernel's peak and the `top` largest variables. Measured only when called."""
+    import uhx_memory  # here: a session that never asks does not load it
+    mib = lambda n: f"{n / (1 << 20):.1f} MiB"
+    kernel, server = uhx_memory.footprint(os.getpid()), uhx_memory.footprint(os.getppid())
+    peak = uhx_memory.peak(os.getpid())  # before the estimate below
+    commands = uhx_memory.group_footprint([h.pid for h in list(_bash_module._live_handles) if h.running])
+    ns = {n: v for n, v in list(_repl._user_ns.items()) if _variables._listed(n, v, _repl._ALWAYS_SKIP)}
+    sizes = {n: min(size, kernel or size) for n, size in uhx_memory.sizes(ns).items()}
+    data = min(sum(sizes.values()), kernel)
+    warn = int(os.environ.get("REPL_MEMORY_WARN_MB", "1536")) << 20
+    level = "high" if warn and max(kernel, commands) > warn else "normal"
+    lines = [f"Memory: {mib(server + kernel + commands)} ({level}); kernel peak {mib(peak)}",
+             f"- server: {mib(server)}",
+             f"- Python, libraries, caches: {mib(kernel - data)}",
+             f"- variables: ~{mib(data)}",
+             f"- running commands: {mib(commands)}"] if kernel else ["Memory of the processes: unknown on this system."]
+    largest = sorted((n for n in sizes if sizes[n]), key=sizes.get, reverse=True)[:max(top, 0)]
+    if largest:
+        lines.append("Largest variables (estimated, a shared object counts once):")
+        lines += [f"- {n}: {type(ns[n]).__name__} ~{mib(sizes[n])}" for n in largest]
+    return "\n".join(lines)
 
 
 def _paths(path: str | None) -> tuple[str, str]:

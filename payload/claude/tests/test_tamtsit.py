@@ -148,9 +148,22 @@ class Activity(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(a["ok"] and a["in"] > 0 and a["out"] > 40 and not {"used", "base"} & a.keys(), a)
         self.assertTrue(d["out"] < 20 < d["in"], d)  # "out": the code Claude wrote; "in": what it got back
         self.assertEqual((b["ok"], b["actions"]), (False, []))
+        self.assertTrue(a["mem"]["peak"] >= a["mem"]["kernel"] > 1 << 20 < a["mem"]["server"] and a["mem"]["commands"] == 0, a["mem"])
         self.assertEqual((c["title"], c["count"]["bash"]), ("%%bash", 1))
         self.assertEqual((a["cut"], d["cut"] > 30_000), (0, True))
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    async def test_memory_is_published_while_a_long_cell_runs(self):
+        d = Path(tempfile.mkdtemp(prefix="uhx-act-"))
+        live = d / "py_run-memory-test.json"
+        async with server(UHX_LOG=str(d / "log.jsonl")) as s:
+            await run(s, "import asyncio")
+            self.assertFalse(live.exists())  # a short cell writes nothing
+            cell = asyncio.create_task(run(s, "x = b'1' * (200 << 20)\nawait asyncio.sleep(5)"))
+            await asyncio.sleep(3.5)
+            self.assertGreater(json.loads(live.read_text())["kernel"], 200 << 20)
+            await cell
+        self.assertEqual([p.name for p in d.iterdir()], ["log.jsonl"])
 
     async def test_rmtree_logs_the_tree_not_wrong_paths(self):
         d = Path(os.path.realpath(tempfile.mkdtemp(prefix="uhx-act-")))
@@ -430,6 +443,47 @@ class Memory(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(2)
             self.assertIn("[mémoire] les commandes", await run(s, "1"))  # in the background too
             self.assertNotIn("[mémoire]", await run(s, "2"))
+
+    async def test_memory_shows_processes_peak_and_largest_variables(self):
+        def mib(label, out):
+            return float(re.search(rf"{label}\D*([\d.]+) MiB", out)[1])
+
+        async with server() as s:
+            pid = await run(s, "import os, sys; os.getpid()")
+            self.assertEqual(await run(s, "'uhx_memory' in sys.modules"), "False")  # nothing loaded before the first call
+            await run(s, "big = b'1' * (200 << 20); del big\nlogs = [str(i) * 20 for i in range(200_000)]\nsmall = {'a': bytearray(5 << 20)}\nalias = logs")
+            out = await run(s, "print(memory())")
+            self.assertRegex(out, r"^Memory: [\d.]+ MiB \(normal\); kernel peak 2\d\d")
+            self.assertGreater(mib("- server:", out), 5)  # readable from inside the sandbox
+            self.assertEqual(mib("running commands:", out), 0)
+            real = (await run(s, "(sys.getsizeof(logs) + sum(map(sys.getsizeof, logs))) / 2**20"))
+            self.assertAlmostEqual(mib("logs: list", out), float(real), delta=float(real) * 0.1)
+            self.assertAlmostEqual(mib("small: dict", out), 5, delta=0.1)
+            self.assertNotIn("alias", out)
+            kernel = mib("caches:", out) + mib("variables:", out)
+            self.assertAlmostEqual(kernel, footprint_mb(pid), delta=10)
+            out = await run(s, f"h = bash({PY + ' -c "import time; x = b\'1\' * (100 << 20); time.sleep(20)"'!r})\nawait asyncio.sleep(2)\nprint(memory(1)); h.kill()")
+            self.assertGreater(mib("running commands:", out), 100)
+            self.assertEqual(out.count("\n- "), 5)  # 4 parts and one variable
+            self.assertNotIn("memory", await run(s, "state()"))
+
+    async def test_memory_stays_cheap_and_survives_odd_objects(self):
+        async with server() as s:
+            r = await run(s, """import time
+class Odd:
+    def __sizeof__(self): raise RuntimeError
+    def __getattr__(self, name): raise KeyError(name)
+odd = Odd(); loop = []; loop.append(loop)
+deep = []
+for _ in range(100_000): deep = [deep]
+shared = bytes(20 << 20); rows = [{'id': i, 'all': shared} for i in range(300_000)]
+same = [bytes(3 << 20)] * 1_000_000
+t = time.perf_counter(); out = memory(); spent = time.perf_counter() - t
+print(out); print('spent', spent)""", timeout=60)
+            self.assertNotIn("Traceback", r)
+            self.assertLess(float(re.search(r"spent ([\d.]+)", r)[1]), 0.5 * SLOW)
+            self.assertRegex(r, r"shared: bytes ~20\.0")
+            self.assertRegex(r, r"same: list ~10\.\d")  # 3 MiB once and 8 bytes per reference
 
     async def test_runaway_c_code_gets_the_kernel_restarted(self):
         async with server(REPL_MEMORY_LIMIT_MB="400", REPL_INTERRUPT_GRACE="1") as s:
@@ -1463,6 +1517,7 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
             self.assertIn("NameError", await run(s, "h()"))
             self.assertIn("'restored'", await run(s, "load()"))
             self.assertEqual(await run(s, "h()"), "ok")
+
 
 
 class Waiting(unittest.IsolatedAsyncioTestCase):

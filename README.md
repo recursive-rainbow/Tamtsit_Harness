@@ -117,6 +117,7 @@ flowchart TB
 | `edit(chemin, ancien, nouveau)` | Remplacement exact, refusé si le texte n'est pas trouvé le nombre de fois prévu |
 | `last_output(n)` | Texte complet d'une sortie abrégée (les 10 dernières) |
 | `state()`, `delete()`, `reset()` | Liste, supprime ou vide les variables |
+| `memory()` | Mémoire du serveur, du noyau et des commandes, pic du noyau et plus grosses variables (tailles estimées) ; ne mesure qu'à l'appel |
 | `save()`, `load()` | Snapshot manuel |
 | `await cg(question)` | Recherche dans le code, si CodeGraph est installé |
 | `passages(doc, mots)` | Extraits d'un PDF, PPTX, DOCX, EPUB ou texte autour des mots donnés, avec la page |
@@ -131,7 +132,7 @@ Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash`
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
 - **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **131 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **134 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
@@ -228,6 +229,7 @@ payload/
     ├── rlm_vendor/
     │   ├── rlm/               noyau (projet tiers)
     │   ├── uhx.py             fonctions et adaptations de Tamtsit
+    │   ├── uhx_memory.py      mesure de la mémoire, à la demande
     │   ├── uhx_secrets.py     reconnaissance des secrets
     │   ├── uhx_protect.py     profil protégé du noyau
     │   └── LICENSE            licence du noyau
