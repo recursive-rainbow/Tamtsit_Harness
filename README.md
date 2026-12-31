@@ -248,7 +248,7 @@ payload/
 Lancer les tests après installation :
 
 ```bash
-cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest test_tamtsit
+cd ~/.claude/tests && ~/.claude/repl-venv/bin/python parallel.py
 ```
 
 Ou depuis un clone, sans rien installer dans `~/.claude` (c'est ce que fait la CI) :

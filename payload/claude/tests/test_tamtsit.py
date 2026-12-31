@@ -1,9 +1,11 @@
 """End-to-end tests for ../mcp_tamtsit.py (host) + vendored rlm kernel, over real MCP stdio.
 
 Run:  cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest -v test_tamtsit
-      or, in a clone, from payload/claude/tests with any environment that has payload/requirements.txt
+      or, in a clone, from payload/claude/tests with any environment that has the packages of payload/requirements-*.txt
+All of it, faster:  python parallel.py    Some classes:  python parallel.py Memory Files
 """
 import asyncio
+import atexit
 import contextlib
 import hashlib
 import importlib.util
@@ -29,7 +31,22 @@ ROOT = Path(__file__).resolve().parent.parent  # the copy next to these tests: ~
 SRV = str(ROOT / "mcp_tamtsit.py")
 SLOW = 4 if os.environ.get("CI") else 1  # shared machines: the speed limits below are for a quiet Mac
 os.environ.pop("NO_COLOR", None)  # set in a py_run kernel: would hide what the server must set itself
-os.environ["UHX_LOG"] = os.path.join(tempfile.mkdtemp(prefix="uhx-log-"), "log.jsonl")  # never the user's real journal
+# Everything the tests write goes there, removed at the end: never the user's real state nor journal.
+TMP = Path(os.path.realpath(tempfile.mkdtemp(prefix="uhx-tests-")))
+tempfile.tempdir = os.environ["TMPDIR"] = str(TMP)
+(TMP / "home").mkdir()
+(TMP / "home/.local").symlink_to(Path.home() / ".local")  # deckcraft-cli finds its program there
+os.environ["HOME"] = str(TMP / "home")
+os.environ["UHX_LOG"] = str(TMP / "log.jsonl")
+
+
+@atexit.register
+def leave_nothing():
+    for _ in range(20):  # a kernel that is quitting may still write its last snapshot
+        shutil.rmtree(TMP, ignore_errors=True)
+        if not TMP.exists():
+            break
+        time.sleep(.25)
 
 
 def text(r):
