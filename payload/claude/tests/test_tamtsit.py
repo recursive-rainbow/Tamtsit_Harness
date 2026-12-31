@@ -61,6 +61,17 @@ async def run(s, code, timeout=30, to=90):
     return text(r)
 
 
+async def gone(pid: int, to=30) -> None:
+    """Wait for the end of a kernel whose server has stopped."""
+    for _ in range(to * 10):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"kernel {pid} still runs after {to} s")
+
+
 def pgrep(pattern: str) -> str:
     # [x] trick keeps pgrep from matching its own shell
     pat = "[" + pattern[0] + "]" + pattern[1:]
@@ -658,9 +669,10 @@ class KernelCare(unittest.IsolatedAsyncioTestCase):
         cwd = tempfile.mkdtemp(prefix="uhx-old-")
         try:
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="old") as s:
-                d = Path(await run(s, "import os; x = 41; os.environ['UHX_STATE_DIR']"))
+                pid, d = eval(await run(s, "import os; x = 41; (os.getpid(), os.environ['UHX_STATE_DIR'])"))
                 await asyncio.sleep(1.5)
-            os.utime(d / "state.snap", (time.time() - 40 * 3600,) * 2)
+            await gone(pid)
+            os.utime(Path(d) / "state.snap", (time.time() - 40 * 3600,) * 2)
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="old") as s:
                 r = await run(s, "x + 1")
                 self.assertIn("il y a 40 h", r)
@@ -1159,12 +1171,15 @@ class SafeStart(unittest.IsolatedAsyncioTestCase):
         cwd = tempfile.mkdtemp(prefix="uhx-cut-")
         try:
             async with server(cwd=cwd) as s:
-                d = Path(await run(s, "import os; x = 'a' * 1000; os.environ['UHX_STATE_DIR']"))
+                pid, d = eval(await run(s, "import os; x = 'a' * 1000; (os.getpid(), os.environ['UHX_STATE_DIR'])"))
                 await asyncio.sleep(1.5)
+            await gone(pid)
+            d = Path(d)
             whole = (d / "state.snap").read_bytes()
             async with server(cwd=cwd, REPL_NO_RESTORE="1") as s:
-                await run(s, "z = 1")
+                pid = int(await run(s, "import os; z = 1; os.getpid()"))
                 await asyncio.sleep(1.5)
+            await gone(pid)
             self.assertEqual((d / "prev/state.snap").read_bytes(), whole)
             (d / "state.snap").write_bytes(whole[:-20])
             async with server(cwd=cwd) as s:
@@ -1280,9 +1295,10 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
         cwd = tempfile.mkdtemp(prefix="uhx-exp-")
         try:
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
-                d = Path(await run(s, "import os; x = 1; os.environ['UHX_STATE_DIR']"))
+                pid, d = eval(await run(s, "import os; x = 1; (os.getpid(), os.environ['UHX_STATE_DIR'])"))
                 await asyncio.sleep(1.5)
-            os.utime(d / "state.snap", (time.time() - 170 * 3600,) * 2)
+            await gone(pid)  # it may outlive its server and write a last snapshot, over the date set below
+            os.utime(Path(d) / "state.snap", (time.time() - 170 * 3600,) * 2)
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
                 r = await run(s, "'x' in globals()")
                 self.assertRegex(r, r"^\[état précédent non restauré: .*170 h.*\]\nFalse$")
