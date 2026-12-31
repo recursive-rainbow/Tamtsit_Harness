@@ -1,14 +1,15 @@
 #!/bin/bash
 # Installe le serveur MCP py_run (tamtsit) et ses composants pour Claude Code et Claude Desktop.
 # Usage : ./install.sh          (demande avant chaque modification de config)
-#         ./install.sh --yes    (sans questions)
+#         ./install.sh --yes    (sans questions ; py_run demandera confirmation à chaque appel)
+#         ./install.sh --yes --allow-py-run   (autorise aussi py_run sans confirmation)
 #         ./install.sh --no-tests
 set -euo pipefail
 
 KIT="$(cd "$(dirname "$0")" && pwd)"
-YES=""; TESTS=1
+YES=""; ALLOW=""; TESTS=1
 for a in "$@"; do
-  case "$a" in --yes) YES="--yes" ;; --no-tests) TESTS=0 ;; *) echo "option inconnue: $a"; exit 2 ;; esac
+  case "$a" in --yes) YES="--yes" ;; --allow-py-run) ALLOW="--allow-py-run" ;; --no-tests) TESTS=0 ;; *) echo "option inconnue: $a"; exit 2 ;; esac
 done
 CL="$HOME/.claude"
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -48,8 +49,7 @@ ok "serveur, noyau rlm, hook et tests copiés"
 
 step "3. Environnement Python (~/.claude/repl-venv)"
 [ -x "$CL/repl-venv/bin/python" ] || uv venv --quiet --python "$PY314" "$CL/repl-venv"
-uv pip install --quiet --python "$CL/repl-venv/bin/python" \
-  "mcp==2.3.0" "dill==0.4.1" "pymupdf==2.2" "pymupdf4llm==2.2" "python-pptx==1.0.2"
+uv pip install --quiet --require-hashes --python "$CL/repl-venv/bin/python" -r "$KIT/payload/requirements.txt"
 "$CL/repl-venv/bin/python" -c "import mcp, dill, pymupdf, pymupdf4llm, pptx" || die "import des bibliothèques impossible"
 ok "mcp, dill, pymupdf, pymupdf4llm, python-pptx importables"
 
@@ -62,7 +62,7 @@ else
 fi
 
 step "5. Configuration de Claude Code et Claude Desktop"
-"$CL/repl-venv/bin/python" "$KIT/payload/merge_config.py" "$HOME" $YES
+"$CL/repl-venv/bin/python" "$KIT/payload/merge_config.py" "$HOME" $YES $ALLOW
 
 step "6. Vérification"
 cd "$HOME" && REPL_NO_RESTORE=1 "$CL/repl-venv/bin/python" - "$CL" <<'PY' || die "le serveur ne répond pas correctement à py_run"

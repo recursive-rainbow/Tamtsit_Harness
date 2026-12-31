@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import bench_taches
 HOME = Path.home(); RLM = HOME / ".claude/rlm_vendor/rlm"
+CHARGE_LIGNE = 57  # tokens par ligne de charge, mesuré
 FMT = " Termine par une seule ligne : REPONSE: <json compact>."
 
 
@@ -77,8 +78,17 @@ def prepare(d, task, claude_md):
     return ans
 
 
+def charge(tokens, path):
+    """Texte neutre et toujours identique, d'environ `tokens` tokens : simule une session déjà longue."""
+    rng = random.Random(11); mots = "réunion projet budget équipe jardin musée voyage recette livre train montagne atelier concert marché village rivière lecture photo hiver printemps".split()
+    path.write_text("Archive sans rapport avec les questions, à ignorer.\n" + "\n".join(f"Note {i} : " + " ".join(rng.choice(mots) for _ in range(20)) + "." for i in range(tokens // CHARGE_LIGNE)))
+    return path
+
+
 async def essai(arm, task, rep, a, base):
-    d = base / f"{task}-{arm}-{rep}"; ans = prepare(d, task, a.claude_md); mcp = {"mcpServers": {}}
+    d = base / (f"{task}-{arm}-{rep}" if not a.charge else "travail")  # même chemin à chaque essai : la charge reste en cache
+    if a.charge: shutil.rmtree(d, ignore_errors=True)
+    ans = prepare(d, task, a.claude_md); mcp = {"mcpServers": {}}
     if arm == "avec":
         mcp["mcpServers"]["tamtsit"] = {"type": "stdio", "command": str(HOME / ".claude/repl-venv/bin/python"), "args": [a.hote],
                                         "env": {"CTX_REPLACE_TRIGGER_BYTES": "12000", "UHX_LOG": str(base / "log.jsonl")}, "alwaysLoad": True}
@@ -87,7 +97,7 @@ async def essai(arm, task, rep, a, base):
     r = dict(arm=arm, task=task, rep=rep, frais=0, cache_lu=0, sortie=0, cout=0.0, tours=0, s=0.0, outils=Counter()); sid = None; got = []; flux = b""
     for q in TASKS[task]:
         cmd = [a.claude, "-p", q, "--model", a.model, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", json.dumps(mcp), "--setting-sources", "project",
-               "--tools", "Read,Grep,Glob,Bash,Edit,Write", "--allowedTools", "Read,Grep,Glob,Bash,Edit,Write,mcp__tamtsit__py_run", "--max-budget-usd", str(a.budget)] + (["--effort", a.effort] if a.effort else []) + (["--resume", sid] if sid else [])
+               "--tools", "Read,Grep,Glob,Bash,Edit,Write", "--allowedTools", "Read,Grep,Glob,Bash,Edit,Write,mcp__tamtsit__py_run", "--max-budget-usd", str(a.budget)] + (["--effort", a.effort] if a.effort else []) + (["--resume", sid] if sid else []) + (["--append-system-prompt-file", str(base / "charge.txt")] if a.charge else [])
         t = time.time(); p = await asyncio.create_subprocess_exec(*cmd, cwd=d, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, limit=1 << 26)
         try: o, e = await asyncio.wait_for(p.communicate(), 300)
         except asyncio.TimeoutError: p.kill(); r["erreur"] = "delai 300 s"; break
@@ -116,8 +126,10 @@ async def essai(arm, task, rep, a, base):
 
 async def main():
     p = argparse.ArgumentParser(); p.add_argument("--reps", type=int, default=3); p.add_argument("--model", default="sonnet"); p.add_argument("--tasks", default=",".join(TASKS)); p.add_argument("--jobs", type=int, default=2); p.add_argument("--arms", default="sans,avec")
-    p.add_argument("--budget", type=float, default=.6); p.add_argument("--claude", default=shutil.which("claude") or "claude"); p.add_argument("--out"); p.add_argument("--effort"); p.add_argument("--garder", action="store_true", help="garder le flux de tous les essais (<out>.flux)"); p.add_argument("--hote", default=str(HOME / ".claude/mcp_tamtsit.py"), help="autre version de l'hôte à comparer"); p.add_argument("--claude-md"); a = p.parse_args()
+    p.add_argument("--budget", type=float, default=.6); p.add_argument("--claude", default=shutil.which("claude") or "claude"); p.add_argument("--out"); p.add_argument("--effort"); p.add_argument("--garder", action="store_true", help="garder le flux de tous les essais (<out>.flux)"); p.add_argument("--hote", default=str(HOME / ".claude/mcp_tamtsit.py"), help="autre version de l'hôte à comparer"); p.add_argument("--claude-md"); p.add_argument("--charge", type=int, default=0, help="tokens de contexte ajoutés à chaque essai ; impose --jobs 1"); a = p.parse_args()
+    if a.charge: a.jobs = 1
     base = Path(os.path.realpath(tempfile.mkdtemp(prefix="tamtsitab"))); sem = asyncio.Semaphore(a.jobs)
+    if a.charge: charge(a.charge, base / "charge.txt")
     if a.claude_md and str(base).startswith("/private/tmp/claude"): sys.exit("--claude-md : Claude Code ignore les CLAUDE.md de son dossier temporaire ; lance avec un autre TMPDIR")
     async def one(*k):
         async with sem: return await essai(*k, a, base)
@@ -127,7 +139,7 @@ async def main():
         for x in glob.glob(str(HOME / ".claude/projects" / ("*" + re.sub(r"[^A-Za-z0-9]", "-", base.name) + "*"))): shutil.rmtree(x, ignore_errors=True)
     emp = {n: hashlib.sha256((HOME / ".claude" / n).read_bytes()).hexdigest()[:12] for n in ("rlm_vendor/uhx.py",)} | {"mcp_tamtsit.py": hashlib.sha256(Path(a.hote).read_bytes()).hexdigest()[:12]}
     if a.claude_md: emp["CLAUDE.md"] = hashlib.sha256(Path(a.claude_md).expanduser().read_bytes()).hexdigest()[:12]
-    s = json.dumps({"date": time.strftime("%F %T"), "modele": a.model, "effort": a.effort, "claude_md": a.claude_md, "empreintes": emp, "essais": rs}, ensure_ascii=False, indent=1)
+    s = json.dumps({"date": time.strftime("%F %T"), "modele": a.model, "effort": a.effort, "claude_md": a.claude_md, "charge": a.charge, "empreintes": emp, "essais": rs}, ensure_ascii=False, indent=1)
     if a.out: Path(a.out).write_text(s)
     print(s if not a.out else "ok")
 

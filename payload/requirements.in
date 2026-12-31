@@ -1,0 +1,7 @@
+# Direct dependencies. After a change, from this folder:
+# uv pip compile requirements.in --universal --python-version 3.14 --generate-hashes -o requirements.txt
+mcp==2.3.0
+dill==0.4.1
+pymupdf==2.2
+pymupdf4llm==2.2
+python-pptx==1.0.2

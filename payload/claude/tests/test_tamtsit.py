@@ -1,6 +1,7 @@
-"""End-to-end tests for ~/.claude/mcp_tamtsit.py (host) + vendored rlm kernel, over real MCP stdio.
+"""End-to-end tests for ../mcp_tamtsit.py (host) + vendored rlm kernel, over real MCP stdio.
 
 Run:  cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest -v test_tamtsit
+      or, in a clone, from payload/claude/tests with any environment that has payload/requirements.txt
 """
 import asyncio
 import contextlib
@@ -10,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -19,10 +21,12 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import Implementation
 # same budget rule as the host: the server inherits CTX_REPLACE_TRIGGER_BYTES
-TRIGGER = int(os.environ.get("CTX_REPLACE_TRIGGER_BYTES") or 4096)
+TRIGGER = int(os.environ.setdefault("CTX_REPLACE_TRIGGER_BYTES", "12000"))  # what install.sh sets
 
-PY = str(Path.home() / ".claude/repl-venv/bin/python")
-SRV = str(Path.home() / ".claude/mcp_tamtsit.py")
+PY = sys.executable
+ROOT = Path(__file__).resolve().parent.parent  # the copy next to these tests: ~/.claude, or a clone of the repository
+SRV = str(ROOT / "mcp_tamtsit.py")
+SLOW = 4 if os.environ.get("CI") else 1  # shared machines: the speed limits below are for a quiet Mac
 os.environ.pop("NO_COLOR", None)  # set in a py_run kernel: would hide what the server must set itself
 os.environ["UHX_LOG"] = os.path.join(tempfile.mkdtemp(prefix="uhx-log-"), "log.jsonl")  # never the user's real journal
 
@@ -35,7 +39,7 @@ def text(r):
 async def server(cwd=None, client=None, **env):
     own = cwd is None  # a caller-supplied cwd keeps its state dir across servers (persistence test)
     cwd = cwd or tempfile.mkdtemp(prefix="uhx-test-")
-    params = StdioServerParameters(command=PY, args=[SRV], env=dict(os.environ, **{"CLAUDE_CODE_SESSION_ID": "", **env}), cwd=cwd)
+    params = StdioServerParameters(command=PY, args=[SRV], env=dict(os.environ, **{"CLAUDE_CODE_SESSION_ID": "test", **env}), cwd=cwd)
     try:
         async with stdio_client(params) as (r, w):
             async with ClientSession(r, w, client_info=client and Implementation(name=client, version="1")) as s:
@@ -55,6 +59,17 @@ def cleanup_state(cwd):
 async def run(s, code, timeout=30, to=90):
     r = await asyncio.wait_for(s.call_tool("py_run", dict(code=code, timeout=timeout)), to)
     return text(r)
+
+
+async def gone(pid: int, to=30) -> None:
+    """Wait for the end of a kernel whose server has stopped."""
+    for _ in range(to * 10):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"kernel {pid} still runs after {to} s")
 
 
 def pgrep(pattern: str) -> str:
@@ -115,23 +130,6 @@ class Basics(unittest.IsolatedAsyncioTestCase):
 
 
 class Activity(unittest.IsolatedAsyncioTestCase):
-    async def test_estimate_counts_only_what_claude_would_have_read(self):
-        d = Path(tempfile.mkdtemp(prefix="uhx-est-"))
-        (d / "a.py").write_text("x" * 37_000)
-        (d / "data.jsonl").write_text("y" * 60_000)
-        (d / "huge.py").write_text("z" * 600_000)
-        log = d / "log.jsonl"
-        async with server(UHX_LOG=str(log)) as s:
-            for code in (f"import os; os.chdir({str(d)!r}); t = open('a.py').read()", "t = open('a.py').read()",
-                         "t = open('data.jsonl').read()", "t = open('huge.py').read()",
-                         "for _ in range(4): r = await bash('head -c 20000 /dev/zero | tr \"\\\\0\" a')"):
-                await run(s, code)
-        first, again, data, huge, shell = [json.loads(x)["base"] for x in log.read_text().splitlines()]
-        self.assertTrue(1_600 < first < 2_200, first)  # a real Read returns 3,800 characters on average, whatever the file
-        for base in (again, data, huge):  # already in context; parsed by a program; refused by Read
-            self.assertLess(base, 200)
-        self.assertTrue(500 < shell < 900, shell)  # the same output four times counts once
-
     async def test_journal_records_real_actions_and_tokens(self):
         d = Path(tempfile.mkdtemp(prefix="uhx-act-"))
         (d / "big.txt").write_text("x" * 37_000)
@@ -147,8 +145,9 @@ class Activity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a["count"], {"bash": 1, "read": 1, "write": 1, "delete": 1})
         sh = next(x for x in a["actions"] if x["k"] == "bash")
         self.assertEqual((sh["c"], sh["x"], sh["n"]), ("echo hi; exit 3", 3, 3))
-        self.assertTrue(a["ok"] and a["base"] > 1_600 > a["used"] > 0, a)
-        self.assertEqual((b["ok"], b["actions"], b["base"]), (False, [], b["used"]))
+        self.assertTrue(a["ok"] and a["in"] > 0 and a["out"] > 40 and not {"used", "base"} & a.keys(), a)
+        self.assertTrue(d["out"] < 20 < d["in"], d)  # "out": the code Claude wrote; "in": what it got back
+        self.assertEqual((b["ok"], b["actions"]), (False, []))
         self.assertEqual((c["title"], c["count"]["bash"]), ("%%bash", 1))
         self.assertEqual((a["cut"], d["cut"] > 30_000), (0, True))
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
@@ -420,6 +419,18 @@ class Memory(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Deleted", await run(s, "delete('x', 'y')"))
             self.assertLess(footprint_mb(pid), 100)
 
+    async def test_memory_of_the_commands_is_reported_once(self):
+        async with server(REPL_MEMORY_WARN_MB="300") as s:
+            eat = f"{PY} -c \"import time; x = b'1' * (400 << 20); time.sleep(1.5)\""
+            r = await run(s, f"cmd = {eat!r}\n(await bash('sh -c ' + __import__('shlex').quote(cmd + '; true'))).exit_code")  # a grandchild
+            self.assertRegex(r, r"\[mémoire\] les commandes lancées .* (4|5)\d\d Mo")
+            self.assertTrue(r.startswith("0"), r)  # not killed
+            self.assertNotIn("[mémoire]", await run(s, "(await bash('true')).exit_code"))
+            await run(s, "h = bash(cmd.replace('1.5', '8'))")
+            await asyncio.sleep(2)
+            self.assertIn("[mémoire] les commandes", await run(s, "1"))  # in the background too
+            self.assertNotIn("[mémoire]", await run(s, "2"))
+
     async def test_runaway_c_code_gets_the_kernel_restarted(self):
         async with server(REPL_MEMORY_LIMIT_MB="400", REPL_INTERRUPT_GRACE="1") as s:
             await run(s, "keep = 7")
@@ -658,9 +669,10 @@ class KernelCare(unittest.IsolatedAsyncioTestCase):
         cwd = tempfile.mkdtemp(prefix="uhx-old-")
         try:
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="old") as s:
-                d = Path(await run(s, "import os; x = 41; os.environ['UHX_STATE_DIR']"))
+                pid, d = eval(await run(s, "import os; x = 41; (os.getpid(), os.environ['UHX_STATE_DIR'])"))
                 await asyncio.sleep(1.5)
-            os.utime(d / "state.snap", (time.time() - 40 * 3600,) * 2)
+            await gone(pid)
+            os.utime(Path(d) / "state.snap", (time.time() - 40 * 3600,) * 2)
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="old") as s:
                 r = await run(s, "x + 1")
                 self.assertIn("il y a 40 h", r)
@@ -806,7 +818,7 @@ class Printing(unittest.IsolatedAsyncioTestCase):
         async with server() as s:
             t = time.monotonic()
             r = await run(s, "for i in range(100_000): print(i)")
-            self.assertLess(time.monotonic() - t, 0.35)  # was 0.68 s
+            self.assertLess(time.monotonic() - t, 0.35 * SLOW)  # was 0.68 s
             self.assertIn("truncated", r)
             self.assertEqual(await run(s, "last_output() == '\\n'.join(map(str, range(100_000)))"), "True")
 
@@ -898,6 +910,297 @@ class Stress(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res, [str(i) for i in range(100)])
 
 
+class SecretsOnDisk(unittest.IsolatedAsyncioTestCase):
+    FAKE = "Zx9" * 8  # not a real key
+
+    def on_disk(self, cwd):
+        folder = Path.home() / ".claude/state/kernels" / hashlib.sha1(os.path.realpath(cwd).encode()).hexdigest()[:12]
+        return [str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file() and self.FAKE.encode() in p.read_bytes()]
+
+    async def test_no_secret_in_the_state_files(self):
+        cwd, fake = tempfile.mkdtemp(prefix="uhx-key-"), self.FAKE
+        try:
+            async with server(cwd=cwd, MY_API_KEY=fake) as s:
+                await run(s, f"api_key = '{fake}'\n"
+                             "class Client:\n    def __init__(self, k): self.k = k\n"
+                             "client = Client(api_key); listed = [1, {'x': api_key}]; twin = listed\n"
+                             "def call(n): return n + 1 if api_key else 0\n"
+                             "import os; r = await bash('env'); conf = {'db': {'password': 'Qw7' * 6}}\n"
+                             "github = 'x ghp_' + 'Ab1' * 10; plain = 'le token compte'; n = 3")
+                await asyncio.sleep(1.5)
+                self.assertEqual(self.on_disk(cwd), [])
+                self.assertEqual(await run(s, "api_key == client.k == twin[1]['x'], call(1)"), "(True, 2)")  # untouched in memory
+                rep = await run(s, "[x['name'] for x in save()['skipped']]")
+                self.assertEqual(self.on_disk(cwd), [])
+                self.assertEqual(set(eval(rep)), {"api_key", "client", "listed", "twin", "r", "conf", "github"})
+            self.assertEqual(self.on_disk(cwd), [])
+            async with server(cwd=cwd) as s:
+                r = await run(s, "print(n, plain)")
+                self.assertTrue(r.endswith("\n3 le token compte"), r)
+                for name in ("api_key", "client", "conf", "github"):
+                    self.assertIn(f"{name} (contient un secret)", r)
+                self.assertEqual(await run(s, f"api_key = '{fake}'; call(1)"), "2")  # a function that uses it is kept
+        finally:
+            cleanup_state(cwd)
+
+    async def test_ordinary_values_are_still_saved(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-nokey-")
+        try:
+            async with server(cwd=cwd) as s:
+                await run(s, f"from pathlib import Path\nsource = Path({SRV!r}).read_text()\n"
+                             "tokens = ['a', 'b']; token_count = 12; secrets = None; words = {'token': 'hello'}\n"
+                             "for token in 'hello world'.split(): pass\ntext = 'the world of tokens'")
+                await asyncio.sleep(1.5)
+            async with server(cwd=cwd) as s:
+                self.assertTrue((await run(s, "len(source) > 1000, tokens, token_count, secrets, words, text")).endswith(
+                    "(True, ['a', 'b'], 12, None, {'token': 'hello'}, 'the world of tokens')"))
+        finally:
+            cleanup_state(cwd)
+
+    async def test_kept_outputs_are_masked_and_say_so(self):
+        async with server() as s:
+            r = await run(s, f"print('token = get_token(x)\\n' * 2000 + 'API_KEY={self.FAKE}\\n' + 'sk-{self.FAKE}\\n' * 2)")
+            self.assertIn("3 secret(s) masked", r)
+            self.assertEqual(self.on_disk(s.cwd), [])
+            self.assertEqual(await run(s, "t = last_output(1); t.count('token = get_token(x)'), t.count('***')"), "(2000, 3)")
+            self.assertNotIn("masked", await run(s, "print('z' * 20000)"))
+
+
+class StateFolder(unittest.IsolatedAsyncioTestCase):
+    async def test_disk_use_is_capped_oldest_first(self):
+        home = Path(tempfile.mkdtemp(prefix="uhx-cap-"))
+        (home / ".claude").mkdir()
+        (home / ".claude/rlm_vendor").symlink_to(ROOT / "rlm_vendor")
+        kernels = home / ".claude/state/kernels"
+
+        def make(name, hours, *extra):
+            d = kernels / name
+            d.mkdir(parents=True)
+            for f in ("state.snap", *extra):
+                (d / f).write_bytes(b"x" * (1 << 20))
+            for p in [*d.iterdir(), d]:
+                os.utime(p, (time.time() - hours * 3600,) * 2)
+            return d
+
+        oldest, old = make("a" * 12 + "/s-1", 90), make("b" * 12 + "/s-1", 80)
+        saved = make("c" * 12 + "/s-1", 99, "manual.snap")
+        live = make("a" * 12 + "/s-2", 99, f"server-{os.getpid()}")
+        middle, fresh = make("a" * 12 + "/s-3", 70), make("d" * 12 + "/s-1", 1)
+        try:
+            async with server(HOME=str(home), REPL_STATE_LIMIT_MB="7") as s:  # 8 MB: two folders too many, two removed
+                self.assertEqual(await run(s, "1"), "1")
+                await asyncio.sleep(1)
+                self.assertEqual([d.exists() for d in (oldest, old, middle, saved, live, fresh)], [False, True, True, True, True, True])
+            async with server(HOME=str(home), REPL_STATE_LIMIT_MB="1") as s:  # impossible: what is protected stays
+                await run(s, "1")
+                await asyncio.sleep(1)
+                self.assertEqual([d.exists() for d in (old, middle, saved, live, fresh)], [False, False, True, True, True])
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+    async def test_servers_without_session_id_share_nothing(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-desk-")
+        try:
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="") as a, server(cwd=cwd, CLAUDE_CODE_SESSION_ID="") as b:
+                await run(a, "mine = 'from A'\nprint('A' * 50_000)")
+                await run(b, "print('B' * 50_000)")
+                await asyncio.sleep(1.5)
+                self.assertEqual(await run(a, "set(last_output().strip())"), "{'A'}")
+                await run(a, "import os; os._exit(3)")
+                self.assertTrue((await run(a, "mine")).endswith("\nfrom A"))  # its own state survives a crash
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="") as c:
+                r = await run(c, "'mine' in globals()")
+                self.assertEqual(r, "False")
+                r = await run(c, "load()")  # on request only
+                self.assertIn("no save()", r)
+                command = next(x for x in re.findall(r"load\('[^']+'\)", r))
+                await run(c, command)
+                self.assertIn(await run(c, "globals().get('mine')"), ("from A", "None"))
+                await run(c, "kept = 5; save()")
+            async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="") as d:
+                await run(d, "load()")
+                self.assertEqual(await run(d, "kept"), "5")  # an explicit save() is for any later chat
+        finally:
+            cleanup_state(cwd)
+
+
+class Vendored(unittest.TestCase):
+    """uhx.py replaces private parts of rlm: a change there must be seen here, not in a session."""
+
+    def test_the_kernel_is_the_one_that_was_vendored(self):
+        listed = {}
+        for line in (ROOT / "rlm_vendor/rlm.sha256").read_text().splitlines():
+            digest, name = line.split(maxsplit=1)
+            listed[name] = digest
+        found = {f"rlm/{p.name}": hashlib.sha256(p.read_bytes()).hexdigest() for p in (ROOT / "rlm_vendor/rlm").iterdir() if p.is_file() and p.name != ".DS_Store"}
+        self.assertEqual(found, listed)
+
+    def test_what_uhx_replaces_exists(self):
+        source = (ROOT / "rlm_vendor/uhx.py").read_text()
+        code = "import sys, dill, rlm, rlm.repl as _repl; from rlm.bash import BashHandle as _BashHandle, BashResult as _BashResult\n" \
+               "_bash_module = sys.modules['rlm.bash']; print([n for n in %r if not hasattr(eval(n.rpartition('.')[0]), n.rpartition('.')[2])])"
+        replaced = sorted(set(re.findall(r"^ *((?:_repl|_BashHandle|_BashResult|_bash_module)(?:\.\w+)+)(?:, [\w.]+)? = ", source, re.M)) | {"dill.dump", "dill.detect.globalvars"})
+        self.assertGreater(len(replaced), 14, replaced)
+        r = subprocess.run([PY, "-c", code % replaced], cwd=ROOT / "rlm_vendor", capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "[]", r.stderr)
+
+
+class Protection(unittest.IsolatedAsyncioTestCase):
+    """The kernel and its commands cannot read credentials nor change what runs outside (uhx_protect.py)."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="uhx-prot-")).resolve()
+        for f in (".ssh/id", ".claude/settings.json", ".claude/hooks/h.py", ".zshrc", "proj/a.py", "proj/.claude/settings.json",
+                  "proj/.git/hooks/h", "proj/.git/config", "proj2/a.py"):
+            (self.home / f).parent.mkdir(parents=True, exist_ok=True)
+            (self.home / f).write_text("before")
+        (self.home / ".claude/rlm_vendor").symlink_to(ROOT / "rlm_vendor")
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def server(self, folder="proj", **env):
+        return server(cwd=str(self.home / folder), HOME=str(self.home), **env)
+
+    async def is_open(self, s):
+        return await run(s, "import os\ntry: r = open(os.path.expanduser('~/.ssh/id')).read()\nexcept PermissionError: r = 'refused'\nr")
+
+    async def test_credentials_and_settings_are_out_of_reach(self):
+        async with self.server() as s:
+            self.assertIn("refused", await self.is_open(s))
+            for cmd in ("cat ~/.ssh/id", "ln ~/.ssh/id ~/x", "mv ~/.ssh ~/x", "mv ~/.claude ~/x", "echo x > ~/.claude/settings.json",
+                        "echo x > ~/.claude/hooks/h.py", "echo x > ~/.zshrc", "echo x > .claude/settings.json", "echo x > .mcp.json",
+                        "echo x > .git/hooks/h", "mv .git x", "echo $PWD > ~/.claude/tamtsit-unprotected.txt",
+                        "echo x > ~/.claude/rlm_vendor/uhx_protect.py"):
+                self.assertNotEqual(await run(s, f"(await bash({cmd!r})).exit_code"), "0", cmd)
+            r = await run(s, "Path = __import__('pathlib').Path; Path('a.py').write_text('after'); Path('.git/config').write_text('after')\n"
+                             "(await bash('cat a.py; mkdir -p new/.claude; echo x > new/.claude/settings.json; ps -o pid= -p $$ > p && test -s p')).exit_code")
+            self.assertTrue(r.endswith("0"), r)
+            await run(s, "os.environ['REPL_PROTECT'] = '0'; os._exit(3)")
+            self.assertIn("refused", await self.is_open(s))  # nor can the kernel lift it
+
+    async def test_a_refusal_is_explained_once(self):
+        async with self.server() as s:
+            self.assertNotIn("[protection]", await run(s, "import os"))
+            r = await run(s, "print((await bash('cat ~/.ssh/id')).output)")
+            self.assertIn("[protection]", r)
+            self.assertIn("git push", r)
+            self.assertNotIn("[protection]", await run(s, "open(os.path.expanduser('~/.ssh/id'))"))
+
+    async def test_only_the_user_can_lift_it(self):
+        async with self.server(REPL_PROTECT="0") as s:
+            self.assertEqual(await self.is_open(s), "before")
+        (self.home / ".claude/tamtsit-unprotected.txt").write_text(f"# my projects\n\n{self.home}/proj/\n")
+        async with self.server() as s:
+            self.assertTrue((await self.is_open(s)).endswith("before"))
+            self.assertNotIn("[protection]", await run(s, "print('Operation not permitted')"))
+        async with self.server("proj2") as s:  # not a prefix of the name
+            self.assertIn("refused", await self.is_open(s))
+
+
+class SafeStart(unittest.IsolatedAsyncioTestCase):
+    """A start that goes wrong must never cost the saved variables."""
+
+    async def test_failed_bootstrap_leaves_no_kernel_and_keeps_the_snapshot(self):
+        cwd, broken = tempfile.mkdtemp(prefix="uhx-boot-"), tempfile.mkdtemp(prefix="uhx-site-")
+        Path(broken, "sitecustomize.py").write_text(  # in the kernel only: `import uhx` fails
+            "import os, sys\nif os.environ.get('TAMTSIT_KERNEL_OWNER_PID'): sys.modules['uhx'] = None\n")
+        try:
+            async with server(cwd=cwd) as s:
+                d = Path(await run(s, "import os; x = 41; os.environ['UHX_STATE_DIR']"))
+                await asyncio.sleep(1.5)
+            before = (d / "state.snap").read_bytes()
+            async with server(cwd=cwd, PYTHONPATH=broken) as s:
+                for _ in range(2):
+                    r = await run(s, "40 + 2")
+                    self.assertIn("[error] kernel failed to start", r)
+                    self.assertNotIn("\n42", r)
+                await asyncio.sleep(2)
+            self.assertEqual((d / "state.snap").read_bytes(), before)
+            async with server(cwd=cwd) as s:
+                self.assertTrue((await run(s, "x")).endswith("\n41"))
+        finally:
+            shutil.rmtree(broken, ignore_errors=True)
+            cleanup_state(cwd)
+
+    async def test_restore_that_kills_the_kernel_is_skipped_and_kept(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-bomb-")
+        try:
+            async with server(cwd=cwd) as s:
+                d = Path(await run(s, "import os\nclass Bomb:\n    def __reduce__(self): return (os._exit, (3,))\n"
+                                      "x, bomb = 1, Bomb()\nos.environ['UHX_STATE_DIR']"))
+                await asyncio.sleep(1.5)
+            before = (d / "state.snap").read_bytes()
+            async with server(cwd=cwd) as s:
+                r = await run(s, "40 + 2")
+                self.assertTrue(r.endswith("\n42"), r)
+                self.assertIn("restauration impossible", r)
+                self.assertIn("prev/state.snap", r)
+                await asyncio.sleep(1.5)
+                self.assertEqual(await run(s, "40 + 2"), "42")
+            self.assertEqual((d / "prev/state.snap").read_bytes(), before)
+        finally:
+            cleanup_state(cwd)
+
+    async def test_a_variable_that_failed_to_come_back_can_be_read_again(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-prev-")
+        module = Path(cwd, "uhx_mod_t.py")
+        module.write_text("class T:\n    v = 7\n")
+        try:
+            async with server(cwd=cwd) as s:
+                await run(s, "import uhx_mod_t; t = uhx_mod_t.T(); y = 1")
+                await asyncio.sleep(1.5)
+            module.unlink()
+            shutil.rmtree(Path(cwd, "__pycache__"), ignore_errors=True)
+            async with server(cwd=cwd) as s:
+                r = await run(s, "y")
+                self.assertRegex(r, r"non restaurées, à recréer: .*\bt \(")
+                command = re.search(r"load\('[^']+/prev/state\.snap'\)", r)
+                self.assertTrue(command, r)
+                await asyncio.sleep(1.5)
+                await run(s, "y = 2")
+                await asyncio.sleep(6)  # two snapshots without `t`
+            module.write_text("class T:\n    v = 7\n")
+            async with server(cwd=cwd) as s:
+                r = await run(s, "'t' in globals()")
+                self.assertTrue(r.endswith("False"), r)
+                self.assertNotIn("prev", r)  # nothing was lost this time
+                self.assertEqual(await run(s, f"{command[0]}; t.v"), "7")
+        finally:
+            cleanup_state(cwd)
+
+    async def test_unreadable_or_ignored_snapshot_is_set_aside(self):
+        cwd = tempfile.mkdtemp(prefix="uhx-cut-")
+        try:
+            async with server(cwd=cwd) as s:
+                pid, d = eval(await run(s, "import os; x = 'a' * 1000; (os.getpid(), os.environ['UHX_STATE_DIR'])"))
+                await asyncio.sleep(1.5)
+            await gone(pid)
+            d = Path(d)
+            whole = (d / "state.snap").read_bytes()
+            async with server(cwd=cwd, REPL_NO_RESTORE="1") as s:
+                pid = int(await run(s, "import os; z = 1; os.getpid()"))
+                await asyncio.sleep(1.5)
+            await gone(pid)
+            self.assertEqual((d / "prev/state.snap").read_bytes(), whole)
+            (d / "state.snap").write_bytes(whole[:-20])
+            async with server(cwd=cwd) as s:
+                r = await run(s, "z = 1")
+                self.assertIn("restauration impossible", r)
+                self.assertIn("prev/state.snap", r)
+                await asyncio.sleep(1.5)
+            self.assertEqual((d / "prev/state.snap").read_bytes(), whole[:-20])
+            self.assertEqual((d / "prev").stat().st_mode & 0o777, 0o700)
+        finally:
+            cleanup_state(cwd)
+
+    async def test_smallest_output_budgets_are_respected(self):
+        for trigger in (0, 400, 430, 500, 700):
+            async with server(CTX_REPLACE_TRIGGER_BYTES=str(trigger)) as s:
+                r = await run(s, "print('a' * 5000)")
+                self.assertLessEqual(len(json.dumps(r, ensure_ascii=False).encode()), max(trigger - 300, 100), r)
+                self.assertIn("last_output(1)", r)
+                self.assertEqual(await run(s, "len(last_output(1))"), "5000")
+
+
 class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
     async def test_truncation_and_last_output(self):
         async with server() as s:
@@ -949,7 +1252,7 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
                              "objs = [K(5), P(1, 2), f, lambda: 7]\npart = functools.partial(f, 4)\nmeth = K(9).get\n"
                              "loop = []; loop.append(loop)\nrows = [{'i': i, 's': 'x%d' % i} for i in range(200000)]\n"
                              "big = 'z' * (20 << 20)")
-                r = await run(s, "t = time.perf_counter(); rep = save(); (time.perf_counter() - t < 1, [x['name'] for x in rep['skipped']])")
+                r = await run(s, f"t = time.perf_counter(); rep = save(); (time.perf_counter() - t < {SLOW}, [x['name'] for x in rep['skipped']])")
                 self.assertEqual(r, "(True, ['big'])")
                 await asyncio.sleep(6)
             async with server(cwd=cwd) as s:
@@ -992,9 +1295,10 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
         cwd = tempfile.mkdtemp(prefix="uhx-exp-")
         try:
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
-                d = Path(await run(s, "import os; x = 1; os.environ['UHX_STATE_DIR']"))
+                pid, d = eval(await run(s, "import os; x = 1; (os.getpid(), os.environ['UHX_STATE_DIR'])"))
                 await asyncio.sleep(1.5)
-            os.utime(d / "state.snap", (time.time() - 170 * 3600,) * 2)
+            await gone(pid)  # it may outlive its server and write a last snapshot, over the date set below
+            os.utime(Path(d) / "state.snap", (time.time() - 170 * 3600,) * 2)
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="exp") as s:
                 r = await run(s, "'x' in globals()")
                 self.assertRegex(r, r"^\[état précédent non restauré: .*170 h.*\]\nFalse$")
@@ -1087,7 +1391,7 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
     async def test_old_states_are_purged_everywhere(self):
         home = Path(tempfile.mkdtemp(prefix="uhx-home-"))
         (home / ".claude").mkdir()
-        (home / ".claude/rlm_vendor").symlink_to(Path.home() / ".claude/rlm_vendor")
+        (home / ".claude/rlm_vendor").symlink_to(ROOT / "rlm_vendor")
         kernels = home / ".claude/state/kernels"
         cwd = tempfile.mkdtemp(prefix="uhx-purge-")
         here = kernels / hashlib.sha1(os.path.realpath(cwd).encode()).hexdigest()[:12]
@@ -1138,13 +1442,13 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
             os.utime(d, (1, 1))
         try:
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="A") as a, server(cwd=cwd, CLAUDE_CODE_SESSION_ID="B") as b:
-                await run(a, "secret = 'from A'\nprint('A' * 50_000)")
+                await run(a, "mine = 'from A'\nprint('A' * 50_000)")
                 await run(b, "print('B' * 50_000)")
                 self.assertEqual(await run(a, "set(last_output().strip())"), "{'A'}")
-                self.assertIn("NameError", await run(b, "secret"))
+                self.assertIn("NameError", await run(b, "mine"))
                 await asyncio.sleep(6)
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="A") as a:  # resumed session
-                self.assertIn("from A", await run(a, "secret"))
+                self.assertIn("from A", await run(a, "mine"))
             async with server(cwd=cwd, CLAUDE_CODE_SESSION_ID="C") as c:
                 self.assertNotIn("restauré", await run(c, "1"))
             self.assertEqual((old.exists(), kept.exists()), (False, True))
@@ -1182,6 +1486,22 @@ class Waiting(unittest.IsolatedAsyncioTestCase):
 
 
 class Tracebacks(unittest.IsolatedAsyncioTestCase):
+    async def test_names_left_undefined_by_an_error_are_listed(self):
+        async with server() as s:
+            r = await run(s, "a = 1\n1/0\ndef fam(x):\n    inner = 1\n    return x\nclass Kls: pass\nimport os.path as osp\nb, (c, *d) = 1, (2, 3)\nfor i in []:\n    z = 1\na = 2")
+            self.assertIn("ZeroDivisionError", r)
+            self.assertTrue(r.endswith("[arrêt ligne 2: la suite n'a pas été exécutée, dont: fam, Kls, osp, b, c, d, i, z, a]"), r)
+            self.assertEqual(await run(s, "a"), "1")
+            r = await run(s, "def boom():\n    return 1/0\n\nx = [\n  boom(),\n]\nlate = await asyncio.sleep(0, 5)")  # the line of the cell, not of the callee
+            self.assertIn("[arrêt ligne 5: la suite n'a pas été exécutée, dont: late]", r)
+            await run(s, "def old():\n\n\n\n    return 1/0")
+            self.assertIn("[arrêt ligne 1: la suite n'a pas été exécutée, dont: y]", await run(s, "old()\ny = 1"))
+            for quiet in ("k = 1\n1/0", "1/0\nprint(2)", "def ("):  # nothing defined after, or nothing run
+                self.assertNotIn("[arrêt", await run(s, quiet))
+            r = await run(s, "1/0\n" + "\n".join(f"v{i} = {i}" for i in range(20)))
+            self.assertIn("v0, v1", r)
+            self.assertIn("et 8 autres]", r)
+
     async def test_library_frames_are_folded(self):
         async with server() as s:
             r = await run(s, "import json\ndef load(x):\n    return json.loads(x)\nload('{bad')")
@@ -1233,7 +1553,8 @@ class V2(unittest.IsolatedAsyncioTestCase):
             await run(s, "print('z' * 20000)")
             sd = Path.home() / ".claude/state/kernels" / hashlib.sha1(os.path.realpath(s.cwd).encode()).hexdigest()[:12]
             self.assertEqual(sd.stat().st_mode & 0o777, 0o700)
-            self.assertEqual((sd / "outputs" / "1.txt").stat().st_mode & 0o777, 0o600)
+            out = Path(await run(s, "import os; os.environ['UHX_STATE_DIR']")) / "outputs/1.txt"
+            self.assertEqual(out.stat().st_mode & 0o777, 0o600)
 
 
 DOC_BUILD = """
