@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+from array import array
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -42,7 +43,7 @@ from rlm import variables as _variables
 from rlm.bash import BashHandle as _BashHandle
 from rlm.bash import bash as _bash
 
-__all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait", "passages", "papers"]
+__all__ = ["CmdResult", "run_cmd", "spawn_cmd", "cg", "state", "memory", "save", "load", "delete", "reset", "last_output", "view", "edit", "wait", "passages", "papers"]
 
 # This process has read them at start: they are not for the commands it runs, where `uhx` and `rlm` would hide a project's own.
 os.environ.pop("MallocLargeCache", None)
@@ -422,11 +423,39 @@ async def _cg_sync(root: Path) -> bool:
 
 
 _CG_FILE = re.compile(r"^\*\*`([^`\n]*[./][^`\n]*)`\*\* — ", re.M)
+_CG_DEF = re.compile(r"^\*\*`[^`\n]+`\*\* \([^)\n]*\) — defined at ", re.M)  # opens the part of a file when one name is asked for
+_CG_SKIP = (".git", ".codegraph", "node_modules", ".venv", "venv", "__pycache__")
+
+
+def _cg_project(root: Path, start: str | None) -> str:
+    """The repository we are in, when the index covers a folder of several: its path in the index, or ''."""
+    cur = Path(start or os.getcwd()).resolve()
+    return next((str(d.relative_to(root)) for d in (cur, *cur.parents) if d != root and root in d.parents and (d / ".git").exists()), "")
+
+
+def _cg_names(query: str) -> list[str]:
+    """The words of the query that can only be names of code: with an underscore, inner capitals or all in capitals."""
+    return [t for t in dict.fromkeys(re.findall(r"[A-Za-z_]\w{2,}", query)) if "_" in t or re.search(r"[a-z][A-Z]", t) or (t.isupper() and len(t) > 3)]
+
+
+async def _cg_text(names: list[str], root: Path, place: str) -> dict[str, list[str]]:
+    """Lines of the files under root/place with these names: what the index does not hold (scripts, settings, documents)."""
+    words = " ".join(f"-e {shlex.quote(n)}" for n in names)
+    where = shlex.quote(f"./{place}" if place else ".")
+    if shutil.which("rg"):
+        skip = " ".join(f"-g '!{d}'" for d in _CG_SKIP)
+        cmd = f"rg -n --no-heading --color never --hidden --no-ignore-vcs -F -w -m 5 {skip} -g '!.env*' {words} {where}"
+    else:
+        cmd = f"grep -rnIFw -m 5 {' '.join(f'--exclude-dir={d}' for d in _CG_SKIP)} --exclude='.env*' {words} {where}"
+    res = await _bash(_wrap(f"{cmd} 2>/dev/null | head -n 300 | cut -c1-250", str(root), None), timeout=20)
+    lines = [uhx_secrets.masked(line.removeprefix("./")) for line in _lines(res.output)]
+    return {n: [line for line in lines if re.search(rf"(?<!\w){n}(?!\w)", line.split(":", 2)[-1])][:8] for n in names}
 
 
 async def cg(query: str, cwd: str | None = None, timeout: float = 30.0, within: str | None = None, limit: int | None = 9000) -> str:
-    """CodeGraph `explore` text for `query`: only the files under `within` (relative to the index) if given, and whole
-    files up to `limit` characters (None: everything). Empty-handed message if no .codegraph/ index."""
+    """CodeGraph `explore` text for `query`: only the files under `within` (relative to the index) if given, else those of the
+    project we are in if it has any, and whole files up to `limit` characters (None: everything). A name that this code does not
+    hold is searched in the text of all files. Empty-handed message if no .codegraph/ index."""
     root = _codegraph_root(cwd)
     if root is None:
         return "[no .codegraph/ index found in current or parent directories]"
@@ -436,20 +465,36 @@ async def cg(query: str, cwd: str | None = None, timeout: float = 30.0, within: 
     if not res.ok:
         return f"{stale}[codegraph error rc={res.returncode}]\n{res.tail(40)}"
     text, marks = res.stdout, list(_CG_FILE.finditer(res.stdout))
-    if not marks:
-        return f"{stale}[index: {root}]\n{text}"
-    end = text.find("\n**Not shown above", marks[-1].start())
-    ends = [m.start() for m in marks[1:]] + [end if end >= 0 else len(text)]
-    files = [(m[1], text[m.start():stop].rstrip() + "\n") for m, stop in zip(marks, ends)]
-    head, tail = text[:marks[0].start()], text[ends[-1]:]
+    end = text.find("\n**Not shown above", marks[-1].start()) if marks else 0
+    starts = [max([m.start() for m in _CG_DEF.finditer(text, last, mark.start())] or [mark.start()])
+              for last, mark in zip([0] + [m.end() for m in marks], marks)]
+    ends = starts[1:] + [end if end >= 0 else len(text)]
+    files = [(m[1], text[start:stop].rstrip() + "\n") for m, start, stop in zip(marks, starts, ends)]
+    head, tail = (text[:starts[0]], text[ends[-1]:]) if marks else (text, "")
+    project = os.path.normpath(os.path.relpath(within, root) if os.path.isabs(within) else within) if within else _cg_project(root, cwd)
+    own = [(p, body) for p, body in files if p == project or p.startswith(project + "/")] if project else files
+    if within and marks and not own:
+        return f"{stale}[index: {root}; no file of the answer is under {project}: {', '.join(m[1] for m in marks)}]"
+    also = ""
     if within:
-        prefix = os.path.normpath(os.path.relpath(within, root) if os.path.isabs(within) else within)
-        files = [(p, body) for p, body in files if p == prefix or p.startswith(prefix + "/")]
-        head, tail = "", ""
-        if not files:
-            return f"{stale}[index: {root}; no file of the answer is under {prefix}: {', '.join(m[1] for m in marks)}]"
+        files, head, tail = own, "", ""
+    elif own and len(own) < len(files):  # the copies of a project say the same thing again
+        others = list(dict.fromkeys(p for p, _ in files if not p.startswith(project + "/")))
+        also = f"[also in: {', '.join(others[:6])}{'…' if len(others) > 6 else ''}; to see one: within=path]\n"
+        files, tail = own, ""
+        head = "\n".join(dict.fromkeys(line for line in head.split("\n") if not (m := re.match(r"- `[^`]+` \(([^():]+/[^():]+):\d+\)", line))
+                                       or m[1].startswith(project + "/")))
+    missing = [n for n in _cg_names(query) if not any(re.search(rf"(?<!\w){n}(?!\w)", body) for _, body in files)]
+    found = await _cg_text(missing, root, project) if missing else {}
+    plain = "".join(f"[{n}: not shown by CodeGraph, found as text in {project or root}]\n" + "\n".join(lines) + "\n" for n, lines in found.items() if lines)
+    if nowhere := [n for n, lines in found.items() if not lines]:
+        plain += f"[nowhere in {project or root}: {', '.join(nowhere)}]\n"
+    if missing and not [w for w in query.split() if w not in missing and "." not in w]:
+        return f"{stale}[index: {root}]\n{plain}"  # only names, none of which this code holds: it would be about something else
+    if not files:
+        return f"{stale}[index: {root}]\n{plain}{text}"
     folders = dict.fromkeys(os.path.dirname(p) or "." for p, _ in files)
-    out, left = [f"{stale}[index: {root}; code of: {', '.join(folders)}]\n{head}"], []
+    out, left = [f"{stale}[index: {root}; code of: {', '.join(folders)}]\n{also}{plain}{head}"], []
     room = float("inf") if limit is None else limit - len(out[0])
     for i, (p, body) in enumerate(files):
         if len(body) > room and (i or len(files) > 1 and room < 2000):
@@ -476,6 +521,30 @@ def state() -> str:
         shown = uhx_secrets.masked(f"{row['name']}={extra}")[len(row["name"]) + 1:] if row.get("value") else extra
         lines.append(f"- {row['name']}: {row['type']} {shown}".rstrip())
     return "\n".join(lines) or "No user variables yet."
+
+
+def memory(top: int = 5) -> str:
+    """Memory of this server now, the kernel's peak and the `top` largest variables. Measured only when called."""
+    import uhx_memory  # here: a session that never asks does not load it
+    mib = lambda n: f"{n / (1 << 20):.1f} MiB"
+    kernel, server = uhx_memory.footprint(os.getpid()), uhx_memory.footprint(os.getppid())
+    peak = uhx_memory.peak(os.getpid())  # before the estimate below
+    commands = uhx_memory.group_footprint([h.pid for h in list(_bash_module._live_handles) if h.running])
+    ns = {n: v for n, v in list(_repl._user_ns.items()) if _variables._listed(n, v, _repl._ALWAYS_SKIP)}
+    sizes = {n: min(size, kernel or size) for n, size in uhx_memory.sizes(ns).items()}
+    data = min(sum(sizes.values()), kernel)
+    warn = int(os.environ.get("REPL_MEMORY_WARN_MB", "1536")) << 20
+    level = "high" if warn and max(kernel, commands) > warn else "normal"
+    lines = [f"Memory: {mib(server + kernel + commands)} ({level}); kernel peak {mib(peak)}",
+             f"- server: {mib(server)}",
+             f"- Python, libraries, caches: {mib(kernel - data)}",
+             f"- variables: ~{mib(data)}",
+             f"- running commands: {mib(commands)}"] if kernel else ["Memory of the processes: unknown on this system."]
+    largest = sorted((n for n in sizes if sizes[n]), key=sizes.get, reverse=True)[:max(top, 0)]
+    if largest:
+        lines.append("Largest variables (estimated, a shared object counts once):")
+        lines += [f"- {n}: {type(ns[n]).__name__} ~{mib(sizes[n])}" for n in largest]
+    return "\n".join(lines)
 
 
 def _paths(path: str | None) -> tuple[str, str]:
@@ -507,22 +576,39 @@ def _restore_helpers() -> None:
 
 def delete(*names: str) -> str:
     """Delete variables by name and free memory."""
-    gone = [n for n in names if n in _repl._user_ns]
+    ns = _repl._user_ns
+    gone = [n for n in names if n in ns]
     for n in gone:
-        del _repl._user_ns[n]
+        value = ns.pop(n)
+        if ns.get("_") is value:  # the last result shown: it would keep the object alive
+            del ns["_"]
+        del value
     _restore_helpers()
     gc.collect()
     return f"Deleted: {', '.join(gone) or 'nothing'}"
 
 
+def _still_running() -> list[str]:
+    """What the user's cells started and that goes on: tasks, threads, commands."""
+    in_cell = lambda code: getattr(code, "co_filename", "").startswith("<cell-")
+    tasks = [t.get_coro() for t in asyncio.all_tasks() if not t.done()]
+    targets = [getattr(t, "_target", None) for t in threading.enumerate()]
+    return ([f"task {c.__qualname__}()" for c in tasks if in_cell(getattr(c, "cr_code", None))]
+            + [f"thread {f.__qualname__}()" for f in targets if in_cell(getattr(f, "__code__", None))]
+            + [f"command {uhx_secrets.masked(h.command[:80])!r} (pid {h.pid})" for h in list(_bash_module._live_handles) if h.running])
+
+
 def reset() -> str:
-    """Delete every user variable."""
-    names = [r["name"] for r in _variables.describe(_repl._user_ns, _repl._ALWAYS_SKIP)]
-    for n in names:
-        _repl._user_ns.pop(n, None)
-    _restore_helpers()
+    """Delete every user variable, function and import: the namespace is as at start. What still runs is named, not stopped."""
+    ns = _repl._user_ns
+    names = [n for n in ns if n != "_" and n not in _HELPERS and n not in _FRESH]
+    for n in [*names, "_"]:
+        ns.pop(n, None)
+    ns.update(_FRESH)  # names of the start that a cell had reused
+    ns.update(_HELPERS)
     gc.collect()
-    return f"Reset {len(names)} variables."
+    left = _still_running()
+    return f"Reset {len(names)} variables." + (f" Still running, with the objects they use: {', '.join(left)}." if left else "")
 
 
 def last_output(n: int | None = None) -> str:
@@ -899,7 +985,7 @@ _repl._run_codes = _run_codes_checked
 _PLAIN = str.maketrans({"’": "'", "‘": "'", "‐": "-", "‑": "-"})
 
 
-def _fold(text: str) -> tuple[str, list[int] | None]:
+def _fold(text: str) -> tuple[str, array | None]:
     """Without accents nor capitals, and the position of each character in `text` (None: the same)."""
     text = text.translate(_PLAIN)
     table = {}
@@ -911,7 +997,7 @@ def _fold(text: str) -> tuple[str, list[int] | None]:
     folded = text.translate(table)
     if all(len(v) == 1 for v in table.values()):
         return folded, None
-    return folded, [i for i, c in enumerate(text) for _ in table.get(ord(c), c)]
+    return folded, array("I", (i for i, c in enumerate(text) for _ in table.get(ord(c), c)))  # 4 bytes each, a list takes 40
 
 
 def _word_pattern(word: str) -> re.Pattern:
@@ -1267,5 +1353,6 @@ if _ACT:
 
 # ---- names: the helpers of the namespace, and what the reserved names mean at start ----
 _NOTHING = object()
+_FRESH = {n: v for n, v in _repl._user_ns.items() if n != "_"}  # what the kernel and the bootstrap put there before this module
 _HELPERS = {"bash": _bash, **{n: globals()[n] for n in __all__ if n != "CmdResult"}}
 _RESERVED = {**{n: _repl._user_ns.get(n, _NOTHING) for n in _repl._ALWAYS_SKIP}, "bash": _bash, "asyncio": asyncio, "rlm": sys.modules["rlm"]}

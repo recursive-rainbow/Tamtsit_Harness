@@ -4,12 +4,24 @@
 #         ./install.sh --yes    (sans questions ; py_run demandera confirmation à chaque appel)
 #         ./install.sh --yes --allow-py-run   (autorise aussi py_run sans confirmation)
 #         ./install.sh --no-tests
+#         ./install.sh --with documents,data   (profils : documents = PDF et PPTX, data = NumPy et DuckDB ; none = aucun)
+#         Sans --with : documents. Un profil déjà installé n'est jamais retiré.
 set -euo pipefail
 
 KIT="$(cd "$(dirname "$0")" && pwd)"
-YES=""; ALLOW=""; TESTS=1
-for a in "$@"; do
-  case "$a" in --yes) YES="--yes" ;; --allow-py-run) ALLOW="--allow-py-run" ;; --no-tests) TESTS=0 ;; *) echo "option inconnue: $a"; exit 2 ;; esac
+YES=""; ALLOW=""; TESTS=1; WITH="documents"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes) YES="--yes" ;; --allow-py-run) ALLOW="--allow-py-run" ;; --no-tests) TESTS=0 ;;
+    --with) WITH="${2:-}"; [ $# -gt 1 ] && shift ;; --with=*) WITH="${1#--with=}" ;;
+    *) echo "option inconnue: $1"; exit 2 ;;
+  esac
+  shift
+done
+PROFILES=()
+[ -n "$WITH" ] || { echo "--with attend une liste : documents, data ou none"; exit 2; }
+for p in ${WITH//,/ }; do
+  case "$p" in documents|data) PROFILES+=("$p") ;; none) ;; *) echo "profil inconnu: $p (documents, data ou none)"; exit 2 ;; esac
 done
 CL="$HOME/.claude"
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -36,6 +48,16 @@ fi
 PY314="$(brew --prefix python@3.14)/bin/python3.14"
 [ -x "$PY314" ] || die "python3.14 introuvable ($PY314)"
 ok "$("$PY314" --version), uv $(uv --version | awk '{print $2}')"
+tools=()  # facultatifs : py_run marche sans eux ; jamais installés par --yes seul
+command -v rg >/dev/null || tools+=(ripgrep)
+command -v ruff >/dev/null || tools+=(ruff)
+if [ ${#tools[@]} -gt 0 ]; then
+  if [ -z "$YES" ] && ask "Facultatif : installer ${tools[*]} avec Homebrew (recherche rapide, vérification du code Python) ?"; then
+    brew install "${tools[@]}" || echo "  échec, sans conséquence pour py_run"
+  else
+    echo "  facultatif, pour plus tard : brew install ${tools[*]}"
+  fi
+fi
 
 step "2. Fichiers du serveur dans ~/.claude"
 mkdir -p "$CL/hooks" "$CL/tests"
@@ -49,9 +71,14 @@ ok "serveur, noyau rlm, hook et tests copiés"
 
 step "3. Environnement Python (~/.claude/repl-venv)"
 [ -x "$CL/repl-venv/bin/python" ] || uv venv --quiet --python "$PY314" "$CL/repl-venv"
-uv pip install --quiet --require-hashes --python "$CL/repl-venv/bin/python" -r "$KIT/payload/requirements.txt"
-"$CL/repl-venv/bin/python" -c "import mcp, dill, pymupdf, pymupdf4llm, pptx" || die "import des bibliothèques impossible"
-ok "mcp, dill, pymupdf, pymupdf4llm, python-pptx importables"
+REQ=(-r "$KIT/payload/requirements-core.txt"); MODULES="mcp, dill"
+for p in ${PROFILES[@]+"${PROFILES[@]}"}; do
+  REQ+=(-r "$KIT/payload/requirements-$p.txt")
+  case "$p" in documents) MODULES+=", pymupdf, pymupdf4llm, pptx" ;; data) MODULES+=", numpy, duckdb" ;; esac
+done
+uv pip install --quiet --require-hashes --python "$CL/repl-venv/bin/python" "${REQ[@]}"
+"$CL/repl-venv/bin/python" -c "import $MODULES" || die "import des bibliothèques impossible"
+ok "$MODULES importables"
 
 step "4. deckcraft-cli (facultatif, rendu des slides)"
 if command -v deckcraft-cli >/dev/null; then

@@ -6,6 +6,7 @@ Run:  cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest -v test_t
 import asyncio
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -84,6 +85,8 @@ class Basics(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(s.init.instructions)
             self.assertIn("bash(", s.init.instructions)
             self.assertLess(len(s.init.instructions), 1300)  # always in context: what the tool description says is not repeated
+            for module in ("pymupdf", "duckdb"):  # named only if its profile is installed
+                self.assertEqual(f"`{module}`" in s.init.instructions, importlib.util.find_spec(module) is not None)
             self.assertEqual({t.name for t in (await s.list_tools()).tools}, {"py_run"})
 
     async def test_expr_state_traceback_syntax(self):
@@ -148,9 +151,22 @@ class Activity(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(a["ok"] and a["in"] > 0 and a["out"] > 40 and not {"used", "base"} & a.keys(), a)
         self.assertTrue(d["out"] < 20 < d["in"], d)  # "out": the code Claude wrote; "in": what it got back
         self.assertEqual((b["ok"], b["actions"]), (False, []))
+        self.assertTrue(a["mem"]["peak"] >= a["mem"]["kernel"] > 1 << 20 < a["mem"]["server"] and a["mem"]["commands"] == 0, a["mem"])
         self.assertEqual((c["title"], c["count"]["bash"]), ("%%bash", 1))
         self.assertEqual((a["cut"], d["cut"] > 30_000), (0, True))
         self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    async def test_memory_is_published_while_a_long_cell_runs(self):
+        d = Path(tempfile.mkdtemp(prefix="uhx-act-"))
+        live = d / "py_run-memory-test.json"
+        async with server(UHX_LOG=str(d / "log.jsonl")) as s:
+            await run(s, "import asyncio")
+            self.assertFalse(live.exists())  # a short cell writes nothing
+            cell = asyncio.create_task(run(s, "x = b'1' * (200 << 20)\nawait asyncio.sleep(5)"))
+            await asyncio.sleep(3.5)
+            self.assertGreater(json.loads(live.read_text())["kernel"], 200 << 20)
+            await cell
+        self.assertEqual([p.name for p in d.iterdir()], ["log.jsonl"])
 
     async def test_rmtree_logs_the_tree_not_wrong_paths(self):
         d = Path(os.path.realpath(tempfile.mkdtemp(prefix="uhx-act-")))
@@ -413,11 +429,54 @@ class Memory(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("[timeout]", r)
             self.assertEqual(await run(s, "keep, os.getpid()"), f"(7, {pid})")
             # already above the limit: small cells still run, so the memory can be freed
+            await run(s, "del x")  # both at once would be over the ceiling
             await run(s, "x = b'1' * (580 << 20)")
             await run(s, "y = b'1' * (60 << 20)")
             self.assertEqual(await run(s, "time.sleep(1); 'runs'"), "runs")
             self.assertIn("Deleted", await run(s, "delete('x', 'y')"))
             self.assertLess(footprint_mb(pid), 100)
+
+    async def test_the_ceiling_does_not_rise_with_each_cell(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:  # ceiling: 350
+            await run(s, "import os, time; keep = 7; big = b'1' * (230 << 20)")
+            seen, shown = [], ""
+            for _ in range(10):
+                shown += await run(s, "import os, time\nif 'more' not in globals(): more = []\nmore.append(b'1' * (40 << 20)); time.sleep(.4)")
+                seen.append(footprint_mb((await run(s, "import os; print(os.getpid())")).split()[-1]))
+            self.assertLess(max(seen), 360, seen)
+            self.assertIn("[mémoire] noyau arrêté", shown)
+            self.assertTrue((await run(s, "keep")).endswith("7"))  # from the snapshot
+
+    async def test_over_the_limit_delete_still_works(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:
+            pid = await run(s, "import os; os.getpid()")
+            await run(s, "import time; big = b'1' * (300 << 20); time.sleep(.6)")
+            self.assertGreater(footprint_mb(pid), 300)
+            self.assertEqual(await run(s, "time.sleep(.6); 'runs'"), "runs")
+            self.assertIn("Deleted", await run(s, "delete('big')"))
+            self.assertEqual(await run(s, "os.getpid()"), pid)
+
+    async def test_a_query_stopped_for_its_memory_is_told_how_to_use_the_disk(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:
+            grow = "import time; x = []\nwhile True: x.append(b'1' * (5 << 20)); time.sleep(.02)"
+            self.assertIn("SET memory_limit", await run(s, grow + "  # duckdb"))
+            await run(s, "x = None")
+            r = await run(s, grow)
+            self.assertIn("[mémoire]", r)
+            self.assertNotIn("SET memory_limit", r)
+
+    async def test_a_background_task_cannot_fill_the_memory_between_cells(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:
+            pid = await run(s, "import asyncio, os; keep = 7; os.getpid()")
+            await asyncio.sleep(1.5)  # snapshot
+            await run(s, "bg = []\nasync def grow():\n    for _ in range(300):\n        bg.append(b'1' * (4 << 20)); await asyncio.sleep(.02)\nt = asyncio.create_task(grow())")
+            await asyncio.sleep(5)
+            with self.assertRaises(ProcessLookupError):  # stopped without waiting for a call
+                os.kill(int(pid), 0)
+            r = await run(s, "keep")
+            self.assertIn("[mémoire] noyau arrêté", r)
+            self.assertIn("perdu", r)
+            self.assertTrue(r.endswith("7"), r)
 
     async def test_memory_of_the_commands_is_reported_once(self):
         async with server(REPL_MEMORY_WARN_MB="300") as s:
@@ -430,6 +489,47 @@ class Memory(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(2)
             self.assertIn("[mémoire] les commandes", await run(s, "1"))  # in the background too
             self.assertNotIn("[mémoire]", await run(s, "2"))
+
+    async def test_memory_shows_processes_peak_and_largest_variables(self):
+        def mib(label, out):
+            return float(re.search(rf"{label}\D*([\d.]+) MiB", out)[1])
+
+        async with server() as s:
+            pid = await run(s, "import os, sys; os.getpid()")
+            self.assertEqual(await run(s, "'uhx_memory' in sys.modules"), "False")  # nothing loaded before the first call
+            await run(s, "big = b'1' * (200 << 20); del big\nlogs = [str(i) * 20 for i in range(200_000)]\nsmall = {'a': bytearray(5 << 20)}\nalias = logs")
+            out = await run(s, "print(memory())")
+            self.assertRegex(out, r"^Memory: [\d.]+ MiB \(normal\); kernel peak 2\d\d")
+            self.assertGreater(mib("- server:", out), 5)  # readable from inside the sandbox
+            self.assertEqual(mib("running commands:", out), 0)
+            real = (await run(s, "(sys.getsizeof(logs) + sum(map(sys.getsizeof, logs))) / 2**20"))
+            self.assertAlmostEqual(mib("logs: list", out), float(real), delta=float(real) * 0.1)
+            self.assertAlmostEqual(mib("small: dict", out), 5, delta=0.1)
+            self.assertNotIn("alias", out)
+            kernel = mib("caches:", out) + mib("variables:", out)
+            self.assertAlmostEqual(kernel, footprint_mb(pid), delta=10)
+            out = await run(s, f"h = bash({PY + ' -c "import time; x = b\'1\' * (100 << 20); time.sleep(20)"'!r})\nawait asyncio.sleep(2)\nprint(memory(1)); h.kill()")
+            self.assertGreater(mib("running commands:", out), 100)
+            self.assertEqual(out.count("\n- "), 5)  # 4 parts and one variable
+            self.assertNotIn("memory", await run(s, "state()"))
+
+    async def test_memory_stays_cheap_and_survives_odd_objects(self):
+        async with server() as s:
+            r = await run(s, """import time
+class Odd:
+    def __sizeof__(self): raise RuntimeError
+    def __getattr__(self, name): raise KeyError(name)
+odd = Odd(); loop = []; loop.append(loop)
+deep = []
+for _ in range(100_000): deep = [deep]
+shared = bytes(20 << 20); rows = [{'id': i, 'all': shared} for i in range(300_000)]
+same = [bytes(3 << 20)] * 1_000_000
+t = time.perf_counter(); out = memory(); spent = time.perf_counter() - t
+print(out); print('spent', spent)""", timeout=60)
+            self.assertNotIn("Traceback", r)
+            self.assertLess(float(re.search(r"spent ([\d.]+)", r)[1]), 0.5 * SLOW)
+            self.assertRegex(r, r"shared: bytes ~20\.0")
+            self.assertRegex(r, r"same: list ~10\.\d")  # 3 MiB once and 8 bytes per reference
 
     async def test_runaway_c_code_gets_the_kernel_restarted(self):
         async with server(REPL_MEMORY_LIMIT_MB="400", REPL_INTERRUPT_GRACE="1") as s:
@@ -614,6 +714,37 @@ open('b.txt').read(), [n for n in os.listdir('.') if 'b.txt' in n]""")
             self.assertNotIn("deux/m.py`**", r)
             self.assertIn("deux/m.py`**", await run(s, f"t = await cg('gamma_ray', cwd={str(d)!r}, limit=None); t[t.index('deux/m.py`**') - 40:][:80]"))
             self.assertIn("no file of the answer is under", await run(s, f"await cg('gamma_ray', cwd={str(d)!r}, within='trois')"))
+
+    @unittest.skipUnless(shutil.which("codegraph"), "codegraph not installed")
+    async def test_cg_answers_for_the_open_project_and_finds_plain_text(self):
+        d = Path(os.path.realpath(tempfile.mkdtemp(prefix="uhx-cg3-")))
+        for sub in ("un", "deux"):  # two copies of a project in one index
+            (d / sub / ".git").mkdir(parents=True)
+            (d / sub / "m.py").write_text("def gamma_ray():\n    return delta_ray()\n\ndef delta_ray():\n    return 1\n")
+            (d / sub / "go.sh").write_text(f"SHARED_FILES=(a b)  # {sub}\n" + "echo $SHARED_FILES\n" * 30)
+            (d / sub / ".env").write_text("SHARED_FILES=sk-from-env\n")
+        (d / "deux" / "only.py").write_text("def only_there(): return 2\n")
+        subprocess.run(["codegraph", "init", str(d)], check=True, capture_output=True)
+        hide = "import shutil; real = shutil.which; shutil.which = lambda n, *a, **k: None if n == 'rg' else real(n, *a, **k)"
+        for engine in ["grep"] + ["rg"] * bool(shutil.which("rg")):
+            async with server() as s:
+                await run(s, f"import os; os.chdir({str(d / 'un')!r})" + (f"\n{hide}" if engine == "grep" else ""))
+                r = await run(s, "await cg('gamma_ray')")
+                self.assertIn("un/m.py`**", r)
+                self.assertNotIn("deux/m.py`**", r)
+                self.assertIn("also in: deux/m.py", r)
+                self.assertNotIn("(deux/", r)  # nor in the summary
+                self.assertIn("deux/only.py`**", await run(s, "await cg('only_there')"))  # wider when the project has nothing
+                self.assertIn("deux/m.py`**", await run(s, "await cg('gamma_ray', within='deux')"))
+                r = await run(s, "await cg('SHARED_FILES')")  # a shell script is not in the index
+                self.assertIn("un/go.sh:1:SHARED_FILES=(a b)", r)
+                self.assertNotIn("def gamma_ray", r)
+                self.assertNotIn("sk-from-env", r)
+                self.assertLess(len(r), 1500)
+                r = await run(s, "await cg('gamma_ray SHARED_FILES')")
+                self.assertTrue("un/go.sh:1:" in r and "un/m.py`**" in r, r)
+                self.assertIn("nowhere in un: zeta_none", await run(s, "await cg('zeta_none')"))
+                self.assertNotIn("nowhere", await run(s, "await cg('how does the ray work')"))
 
 
 class KernelCare(unittest.IsolatedAsyncioTestCase):
@@ -1464,6 +1595,41 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
             self.assertIn("'restored'", await run(s, "load()"))
             self.assertEqual(await run(s, "h()"), "ok")
 
+    async def test_reset_leaves_a_fresh_namespace(self):
+        async with server() as s:
+            fresh = await run(s, "print(sorted(n for n in globals() if n != '_'))")
+            await run(s, "import math, weakref\nfrom json import dumps\nfor i in range(250): globals()[f'v{i}'] = i\n"
+                         "globals()['n' * 110] = 1\n_hidden = [1]\nos = view = asyncio = None\ndef f(): pass\nclass Big: pass\nbig = Big()\n"
+                         "import sys; sys.probe = weakref.ref(big)")
+            await run(s, "big")  # now in `_` too
+            self.assertRegex(await run(s, "reset()"), r"^Reset 26\d variables\.$")
+            self.assertEqual(await run(s, "print(sorted(n for n in globals() if n != '_'))"), fresh)
+            self.assertEqual(await run(s, "import os, sys\nsys.probe() is None, os.getcwd() != '', callable(view), asyncio.sleep is not None, "
+                                          "(await bash('echo ok')).output"), "(True, True, True, True, 'ok\\n')")
+
+    async def test_reset_names_what_still_runs(self):
+        async with server() as s:
+            await run(s, "import asyncio, sys, threading\nsys.ticks = []\nasync def tick():\n    while True:\n"
+                         "        sys.ticks.append(1); await asyncio.sleep(.05)\ndef nap(): sys.stop.wait()\nsys.stop = threading.Event()\n"
+                         "t = asyncio.create_task(tick())\nth = threading.Thread(target=nap, daemon=True); th.start()\n"
+                         "h = bash('sleep 30', timeout=None); sys.h = h")
+            r = await run(s, "reset()")
+            for name in ("tick()", "nap()", "'sleep 30'"):
+                self.assertIn(name, r)
+            self.assertEqual(await run(s, "import sys, asyncio\nn = len(sys.ticks); await asyncio.sleep(.3); len(sys.ticks) > n, sys.h.running"),
+                             "(True, True)")  # said, not stopped
+            await run(s, "sys.stop.set(); sys.h.kill()")
+
+    async def test_delete_frees_an_object_that_was_shown(self):
+        async with server() as s:
+            await run(s, "import weakref\nclass Big: pass\nbig = Big(); alias = Big(); same = alias; r1 = weakref.ref(big); r2 = weakref.ref(alias)")
+            await run(s, "big")
+            self.assertEqual(await run(s, "x = delete('big'); r1() is None"), "True")
+            await run(s, "alias")
+            self.assertEqual(await run(s, "x = delete('alias'); r2() is same"), "True")  # still held by the user
+            await run(s, "41 + 1")
+            self.assertEqual(await run(s, "x = delete('same'); _"), "42")  # another result is not touched
+
 
 class Waiting(unittest.IsolatedAsyncioTestCase):
     async def test_wait_reports_end_or_progress_without_killing(self):
@@ -1486,6 +1652,17 @@ class Waiting(unittest.IsolatedAsyncioTestCase):
 
 
 class Tracebacks(unittest.IsolatedAsyncioTestCase):
+    async def test_a_missing_module_says_how_to_do_without_installing(self):
+        async with server() as s:
+            r = await run(s, "import zz_absent.part")
+            self.assertIn("ModuleNotFoundError", r)
+            self.assertIn("[module absent: zz_absent.", r)
+            self.assertIn("uv run --no-project --with", r)
+            self.assertNotIn("[module absent", await run(s, "import zz_absent"))  # said once
+            self.assertNotIn("[module absent", await run(s, "import json.zz_part"))  # the package is there
+            r = await run(s, "raise ModuleNotFoundError(\"No module named 'duckdb'\", name='duckdb')")
+            self.assertIn("install.sh --with documents,data", r)
+
     async def test_names_left_undefined_by_an_error_are_listed(self):
         async with server() as s:
             r = await run(s, "a = 1\n1/0\ndef fam(x):\n    inner = 1\n    return x\nclass Kls: pass\nimport os.path as osp\nb, (c, *d) = 1, (2, 3)\nfor i in []:\n    z = 1\na = 2")
@@ -1580,6 +1757,7 @@ w.close()
 """
 
 
+@unittest.skipUnless(importlib.util.find_spec("pymupdf"), "documents profile not installed")
 class Documents(unittest.IsolatedAsyncioTestCase):
     """PDF/PPTX work stays inside the REPL: the document goes into variables, only a short answer comes back."""
 
@@ -1629,6 +1807,7 @@ law = pdf('law.pdf', [filler, 'Article 14. Le client peut contester une facture 
 """
 
 
+@unittest.skipUnless(importlib.util.find_spec("pymupdf"), "documents profile not installed")
 class Passages(unittest.IsolatedAsyncioTestCase):
     """Extracts of documents: right page, nothing hidden (no result, list cut, page without text)."""
 
@@ -1655,6 +1834,23 @@ class Passages(unittest.IsolatedAsyncioTestCase):
             self.assertIn("exceptionnel", r)
             self.assertIn("l. 8", r)
             self.assertIn("LISTE COUPÉE, 20 extraits", r)
+
+    async def test_one_ligature_costs_little_memory_and_moves_nothing(self):
+        async with server() as s:
+            r = await run(s, r"""
+import tracemalloc, uhx
+def same(t):  # the whole text folds as its characters one by one, each keeping its own position
+    one = [uhx._fold(c)[0] for c in t]
+    folded, where = uhx._fold(t)
+    return folded == "".join(one) and list(range(len(t)) if where is None else where) == [i for i, p in enumerate(one) for _ in p]
+texts = ["", "abc", "É", "ﬁ", "ﬁn", "la ﬁ", "e\u0301t\u0301", "\u0301", "½ ﬃ ß Ǆ ㎏", "l’été\nœuvre ﬀ\n", "ﷺ" * 50 + "x"]
+print([t for t in texts if not same(t)])
+big = "Le texte simple et court. " * 40_000
+big = big[:500_000] + "ﬁ" + big[500_000:]
+tracemalloc.start(); folded, where = uhx._fold(big); peak = tracemalloc.get_traced_memory()[1]; tracemalloc.stop()
+print(peak < 10 << 20, where[499_999:500_003] == type(where)(where.typecode, [499_999, 500_000, 500_000, 500_001]) if hasattr(where, "typecode") else peak >> 20)
+""")
+            self.assertEqual(r, "[]\nTrue True")
 
     async def test_result_can_be_looped_over(self):  # seen in real sessions: `for x in passages(...): print(x)`
         async with server() as s:

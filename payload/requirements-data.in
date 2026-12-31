@@ -1,0 +1,4 @@
+# Profile: SQL on large files (CSV, Parquet) and numbers. After a change, from this folder:
+# uv pip compile requirements-data.in -c requirements-core.txt -c requirements-documents.txt --universal --python-version 3.14 --generate-hashes -o requirements-data.txt
+numpy==2.5.5
+duckdb==2.0.1

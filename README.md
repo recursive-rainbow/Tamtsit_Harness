@@ -116,22 +116,23 @@ flowchart TB
 | `view(chemin, début, n)` | Affiche des lignes numérotées |
 | `edit(chemin, ancien, nouveau)` | Remplacement exact, refusé si le texte n'est pas trouvé le nombre de fois prévu |
 | `last_output(n)` | Texte complet d'une sortie abrégée (les 10 dernières) |
-| `state()`, `delete()`, `reset()` | Liste, supprime ou vide les variables |
+| `state()`, `delete()`, `reset()` | Liste, supprime ou vide les variables (`reset()` retire aussi les fonctions et les imports) |
+| `memory()` | Mémoire du serveur, du noyau et des commandes, pic du noyau et plus grosses variables (tailles estimées) ; ne mesure qu'à l'appel |
 | `save()`, `load()` | Snapshot manuel |
-| `await cg(question)` | Recherche dans le code, si CodeGraph est installé |
+| `await cg(question)` | Recherche dans le code, si CodeGraph est installé : le projet ouvert d'abord, puis le texte des fichiers pour un nom que CodeGraph ne montre pas |
 | `passages(doc, mots)` | Extraits d'un PDF, PPTX, DOCX, EPUB ou texte autour des mots donnés, avec la page |
 | `await papers(question, source)` | Recherche d'articles dans PubMed, arXiv ou Crossref ; les résumés restent en variable |
 
-Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash` exécute toute la cellule comme un script shell. `pymupdf`, `pymupdf4llm` et `python-pptx` sont installés pour lire et créer des PDF et des PPTX. `passages()` et `papers()` ne sont pas annoncées à Claude au démarrage : nommez-les pour qu'il s'en serve. `papers()` envoie seulement les mots cherchés au service choisi.
+Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash` exécute toute la cellule comme un script shell. `pymupdf`, `pymupdf4llm` et `python-pptx` sont installés par défaut pour lire et créer des PDF et des PPTX. `passages()` et `papers()` ne sont pas annoncées à Claude au démarrage : nommez-les pour qu'il s'en serve. `papers()` envoie seulement les mots cherchés au service choisi.
 
 ## Fiabilité
 
 - **Rien n'est perdu en silence.** Après un redémarrage, Claude voit ce qui est restauré, ce qui ne l'est pas et quels appels refaire. Un snapshot qui n'a pas pu être relu en entier est gardé à part (un seul, le dernier), avec la commande pour le relire.
 - **Erreurs explicites.** Si une cellule échoue en route, Claude voit quels noms n'ont pas été définis.
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
-- **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go.
+- **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go, redémarrage du noyau à 3,5 Go, même entre deux appels. C'est un relevé régulier, pas une limite imposée par le système : un dépassement bref reste possible.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **131 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **144 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
@@ -153,7 +154,7 @@ Le coût en tokens dépend du modèle et de l'usage : voir [Quand Tamtsit est-il
 
 - macOS et [Homebrew](https://brew.sh)
 - Claude Code et/ou Claude Desktop
-- Facultatif : CodeGraph pour `cg()`, [`deckcraft-cli`](https://github.com/storytold/deckcraft/releases) pour prévisualiser des présentations
+- Facultatif : `ripgrep` (`rg`, recherche plus rapide que `grep`) et `ruff` (vérification du code Python), proposés par l'installeur ; CodeGraph pour `cg()`, [`deckcraft-cli`](https://github.com/storytold/deckcraft/releases) pour prévisualiser des présentations
 
 `install.sh` installe lui-même Python 3.14 et `uv` s'ils manquent.
 
@@ -169,7 +170,15 @@ Le coût en tokens dépend du modèle et de l'usage : voir [Quand Tamtsit est-il
 
 3. Rouvrir Claude et vérifier que `tamtsit` apparaît dans `/mcp` (Claude Code) ou dans Réglages > Développeur (Claude Desktop).
 
-Le script demande confirmation avant chaque modification de la configuration de Claude et sauvegarde les fichiers modifiés. Options : `--yes` (sans questions), `--allow-py-run` (autorise `py_run` sans confirmation), `--no-tests` (sans la suite de tests, environ 3 min).
+Le script demande confirmation avant chaque modification de la configuration de Claude et sauvegarde les fichiers modifiés. Options : `--yes` (sans questions), `--allow-py-run` (autorise `py_run` sans confirmation), `--no-tests` (sans la suite de tests, environ 3 min), `--with` (profils, ci-dessous).
+
+| Profil | Contenu | Disque |
+|---|---|---|
+| toujours installé | `mcp`, `dill` | 29 Mo |
+| `documents` (par défaut) | `pymupdf`, `pymupdf4llm`, `python-pptx` | environ 255 Mo de plus |
+| `data` | `numpy`, `duckdb` (SQL sur de gros CSV ou Parquet) | environ 50 Mo de plus que `documents`, qui contient déjà `numpy` |
+
+`./install.sh --with documents,data` installe les deux, `--with none` aucun. Un profil déjà installé n'est jamais retiré. Si un module manque, `py_run` indique comment l'utiliser sans l'installer, avec `uv run --with`. Un profil installé mais non utilisé ne coûte que du disque : rien n'est chargé avant l'`import`.
 
 ## Réglages
 
@@ -178,7 +187,7 @@ Variables d'environnement du serveur :
 | Variable | Défaut | Effet |
 |---|---|---|
 | `REPL_MEMORY_WARN_MB` | `1536` | Seuil d'avertissement mémoire (`0` : jamais) |
-| `REPL_MEMORY_LIMIT_MB` | `3072` | Seuil d'interruption (`0` : aucune limite) |
+| `REPL_MEMORY_LIMIT_MB` | `3072` | Seuil d'interruption de la cellule ; le noyau redémarre 1/6 au-dessus (`0` : aucune limite) |
 | `REPL_SNAPSHOT_TIMEOUT` | `30` | Durée maximale d'un snapshot, en secondes |
 | `REPL_INTERRUPT_GRACE` | `5` | Délai avant de redémarrer un noyau qui ne répond pas |
 | `REPL_STATE_LIMIT_MB` | `1024` | Espace disque de tous les états enregistrés (`0` : aucune limite) |
@@ -221,13 +230,14 @@ Un appel dure 130 secondes par défaut ; Claude peut demander jusqu'à 30 minute
 install.sh                     installation
 payload/
 ├── merge_config.py            ajout à la configuration de Claude
-├── requirements.txt           dépendances exactes, avec empreintes
+├── requirements-*.txt         dépendances exactes de chaque profil, avec empreintes
 ├── CLAUDE-py_run.md           consignes ajoutées à CLAUDE.md
 └── claude/
     ├── mcp_tamtsit.py         serveur MCP
     ├── rlm_vendor/
     │   ├── rlm/               noyau (projet tiers)
     │   ├── uhx.py             fonctions et adaptations de Tamtsit
+    │   ├── uhx_memory.py      mesure de la mémoire, à la demande
     │   ├── uhx_secrets.py     reconnaissance des secrets
     │   ├── uhx_protect.py     profil protégé du noyau
     │   └── LICENSE            licence du noyau
@@ -244,7 +254,7 @@ cd ~/.claude/tests && ~/.claude/repl-venv/bin/python -m unittest test_tamtsit
 Ou depuis un clone, sans rien installer dans `~/.claude` (c'est ce que fait la CI) :
 
 ```bash
-uv venv --python 3.14 .venv && uv pip install --require-hashes --python .venv/bin/python -r payload/requirements.txt && cd payload/claude/tests && ../../../.venv/bin/python -m unittest test_tamtsit
+uv venv --python 3.14 .venv && uv pip install --require-hashes --python .venv/bin/python -r payload/requirements-core.txt -r payload/requirements-documents.txt && cd payload/claude/tests && ../../../.venv/bin/python -m unittest test_tamtsit
 ```
 
 ## Licence

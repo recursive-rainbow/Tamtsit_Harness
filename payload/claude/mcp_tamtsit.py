@@ -5,8 +5,8 @@
 import ast
 import asyncio
 import contextlib
-import ctypes
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -26,6 +26,7 @@ except ImportError:
 HOME = Path.home()
 VENDOR = Path(__file__).resolve().parent / "rlm_vendor"  # ~/.claude once installed, or a clone under test
 sys.path.insert(0, str(VENDOR))
+import uhx_memory  # noqa: E402
 import uhx_protect  # noqa: E402
 import uhx_secrets  # noqa: E402
 
@@ -47,6 +48,7 @@ OUTPUTS_DIR = SESSION_DIR / "outputs"  # full text of the last truncated outputs
 OUTPUTS_KEPT = 10
 ACTIONS = STATE_DIR / f"actions-{os.getpid()}.jsonl"  # written by the kernel (uhx.py), read after each cell
 ACTIVITY_LOG = Path(os.environ.get("UHX_LOG") or HOME / ".claude" / "state" / "py_run-activity.jsonl")
+LIVE_MEMORY = ACTIVITY_LOG.with_name(f"py_run-memory-{SESSION}.json")  # only while a cell runs
 
 # context-mode's PostToolUse hook replaces any MCP result over CTX_REPLACE_TRIGGER_BYTES (default 4096, measured
 # JSON-escaped) with a ctx_search pointer: stay under it so the model always gets the text itself.
@@ -67,7 +69,11 @@ MAX_TIMEOUT = 1800.0
 ORPHAN_GRACE = 5.0
 MEMORY_WARN = int(os.environ.get("REPL_MEMORY_WARN_MB", "1536")) << 20  # 0: never
 MEMORY_LIMIT = int(os.environ.get("REPL_MEMORY_LIMIT_MB", "3072")) << 20  # 0: no limit
+MEMORY_CEILING = MEMORY_LIMIT + MEMORY_LIMIT // 6  # the kernel is restarted over it, in a cell or between two; it never moves
 MEMORY_POLL = 0.25
+MEMORY_POLL_NEAR = 0.05  # over half the limit: 1 GB/s is common
+MEMORY_POLL_IDLE = 1.0  # between cells: a background task may go on
+LIVE_EVERY = 2.0  # seconds between two measures shown by the monitor while a cell runs
 
 # Always in context, next to py_run's description: only what that description does not say.
 INSTRUCTIONS = """\
@@ -79,6 +85,10 @@ Lines in French between square brackets (`[bash terminé] ...`) in a `py_run` ou
 - Run programs with `bash()`, not `subprocess`; a project through its own environment (`uv run`, `.venv/bin/python`).
 - Documents: `pymupdf`, `pymupdf4llm.to_markdown(doc, use_ocr=False)` and `pptx` import here; print only the passages you need. \
 Check slides with `deckcraft-cli render deck.pptx --all --scale 1 OUTDIR`."""
+if importlib.util.find_spec("pymupdf") is None:  # installed without the documents profile
+    INSTRUCTIONS = INSTRUCTIONS[:INSTRUCTIONS.index("\n- Documents:")]
+if importlib.util.find_spec("duckdb"):  # the data profile
+    INSTRUCTIONS += "\n- Large CSV or Parquet: query the file with `duckdb`, it imports here."
 
 
 class Server(MCPServer):
@@ -101,7 +111,7 @@ import asyncio
 import os as _uhx_os
 import rlm as _uhx_rlm
 bash = _uhx_rlm.bash
-from uhx import run_cmd, spawn_cmd, cg, state, save, load, delete, reset, last_output, view, edit, wait, passages, papers
+from uhx import run_cmd, spawn_cmd, cg, state, memory, save, load, delete, reset, last_output, view, edit, wait, passages, papers
 """
 
 BASH_MAGIC = re.compile(r"\A(?:[ \t]*(?:#[^\n]*)?\n)*[ \t]*%%bash\b([^\r\n]*)(?:\r?\n|\Z)")
@@ -186,7 +196,7 @@ def _log_activity(ex: "Execution", flag: str, code: str, text: str, started: flo
         rec = {"id": ex.rid[:12], "t": round(started * 1000), "ms": round((time.time() - started) * 1000), "app": app,
                "session": SESSION, "cwd": CWD, "title": title, "ok": not flag and ex.error is None, "cut": cut,
                "in": round(len(text) / CHARS_PER_TOKEN), "out": round(len(code) / CHARS_PER_TOKEN),  # as the model sees them
-               "count": count, "actions": sorted(actions, key=lambda a: a["k"] == "read")[:40]}
+               "mem": KERNEL.memory(), "count": count, "actions": sorted(actions, key=lambda a: a["k"] == "read")[:40]}
         ACTIVITY_LOG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if ACTIVITY_LOG.exists() and ACTIVITY_LOG.stat().st_size > 2_000_000:
             os.replace(ACTIVITY_LOG, f"{ACTIVITY_LOG}.old")
@@ -231,29 +241,6 @@ def _mtime(path: Path) -> int:
         return path.stat().st_mtime_ns
     except OSError:
         return 0
-
-
-def _footprint(pid: int) -> int:
-    """Physical memory of a process in bytes, swapped and compressed pages included (0 if unknown)."""
-    try:
-        info = (ctypes.c_uint64 * 64)()
-        # rusage_info_v0: a 16-byte uuid, then 64-bit fields, ri_phys_footprint being the 8th
-        return info[9] if ctypes.CDLL(None).proc_pid_rusage(pid, 0, ctypes.byref(info)) == 0 else 0
-    except (AttributeError, OSError):
-        return 0
-
-
-def _group_footprint(pgids) -> int:
-    """Memory of all the processes of these groups: a command and what it started."""
-    total = 0
-    try:
-        lib, pids = ctypes.CDLL(None), (ctypes.c_int * 1024)()
-        for pgid in pgids:
-            size = lib.proc_listpids(2, pgid, pids, ctypes.sizeof(pids))  # 2: PROC_PGRP_ONLY; the size is in bytes
-            total += sum(_footprint(pid) for pid in pids[:max(size, 0) // 4] if pid)
-    except (AttributeError, OSError):
-        pass
-    return total
 
 
 def _mb(n: int) -> str:
@@ -461,6 +448,7 @@ class Kernel:
         self.snapshot_cost = 0.0
         self.snapshot_ok = True
         self.snapshot_mtime = 0  # of the last snapshot this host saw succeed
+        self.watch_task: asyncio.Task | None = None
         self.memory_said = False
         self.commands_peak = 0  # memory of the commands since the last notice check, seen every MEMORY_POLL during a cell
         self.commands_said = False
@@ -557,6 +545,8 @@ class Kernel:
                               f"{'… ' if len(self.unsaved) > 8 else ''}{shown}]")
         self.unsaved.clear()
         self.restarts += 1
+        if MEMORY_LIMIT:
+            self.watch_task = asyncio.get_running_loop().create_task(self._watch_memory(self.proc))
 
     async def _restore(self, crashed: bool) -> str:
         if not SNAPSHOT.exists():
@@ -753,7 +743,7 @@ class Kernel:
 
     # ---- cells -------------------------------------------------------------
     async def run(self, code: str, timeout: float) -> tuple[Execution, str]:
-        """Run one cell. Returns (execution, flag) with flag in {'', 'timeout', 'killed'}."""
+        """Run one cell. Returns (execution, flag) with flag in {'', 'timeout', 'memory', 'ceiling', 'killed', 'died'}."""
         asked = time.monotonic()
         async with self.exec_lock:
             waited = time.monotonic() - asked
@@ -775,6 +765,8 @@ class Kernel:
                 flag = await self._wait_cell(ex, timeout)
                 if flag:
                     flag = await self._stop_cell(ex, flag)
+                if used := await self._hold_ceiling():
+                    ex.memory, flag = used, "ceiling"
             except asyncio.CancelledError:
                 # The MCP server cancels every further await here: the stop needs its own task (see _settle).
                 self.cancelled.append(ex.rid)
@@ -782,6 +774,8 @@ class Kernel:
                 raise
             finally:
                 self.current = None
+                with contextlib.suppress(OSError):
+                    LIVE_MEMORY.unlink(missing_ok=True)
                 if ex.rid not in self.cancelled:
                     self.waiters.pop(ex.rid, None)
             if ex.died and not flag:
@@ -792,30 +786,71 @@ class Kernel:
     async def _wait_cell(self, ex: Execution, timeout: float) -> str:
         """Wait for the end of the cell: '', or why it must be stopped. Runs here, not in the kernel, whose GIL may be held."""
         deadline = time.monotonic() + timeout
-        # A kernel already near or over the limit must still be able to run delete(): only a growth stops the cell.
-        limit = MEMORY_LIMIT and max(MEMORY_LIMIT, _footprint(self.proc.pid) + MEMORY_LIMIT // 6)
+        # A kernel already near or over the limit must still be able to run delete(): it has up to the ceiling.
+        used = uhx_memory.footprint(self.proc.pid) if MEMORY_LIMIT else 0
+        limit = MEMORY_CEILING if used + MEMORY_LIMIT // 6 > MEMORY_LIMIT else MEMORY_LIMIT
+        live = time.monotonic() + LIVE_EVERY
         while (left := deadline - time.monotonic()) > 0:
-            await asyncio.wait({ex.done}, timeout=min(left, MEMORY_POLL) if limit or MEMORY_WARN else left)
+            if SESSION and time.monotonic() >= live:
+                live = time.monotonic() + LIVE_EVERY
+                self.publish_memory()
+            poll = MEMORY_POLL_NEAR if limit and used > MEMORY_LIMIT // 2 else MEMORY_POLL
+            await asyncio.wait({ex.done}, timeout=min(left, poll) if limit or MEMORY_WARN else left)
             if ex.done.done():
                 return ""
             if MEMORY_WARN and self.pids:
-                self.commands_peak = max(self.commands_peak, _group_footprint(list(self.pids)))
-            if limit and self.proc is not None and (used := _footprint(self.proc.pid)) > limit:
+                self.commands_peak = max(self.commands_peak, uhx_memory.group_footprint(list(self.pids)))
+            if limit and self.proc is not None and (used := uhx_memory.footprint(self.proc.pid)) > limit:
                 ex.memory = used
                 return "memory"
         return "timeout"
 
+    async def _hold_ceiling(self) -> int:
+        """Stop a kernel over MEMORY_CEILING; its footprint then, else 0. The caller holds exec_lock."""
+        used = uhx_memory.footprint(self.proc.pid) if MEMORY_LIMIT and self.running else 0
+        if used <= MEMORY_CEILING:
+            return 0
+        await self.kill()
+        return used
+
+    async def _watch_memory(self, proc) -> None:
+        """Between cells, while this kernel lives. A cell watches itself, a snapshot is short."""
+        while self.proc is proc and self.running:
+            await asyncio.sleep(MEMORY_POLL_IDLE)
+            if self.proc is not proc or not self.running or self.exec_lock.locked() or uhx_memory.footprint(self.proc.pid) <= MEMORY_CEILING:
+                continue
+            async with self.exec_lock:
+                await self._settle()
+                if used := await self._hold_ceiling():
+                    self.notes.append(f"[mémoire] noyau arrêté entre deux appels, avec ses commandes: il atteignait {_mb(used)} (plafond "
+                                      f"{_mb(MEMORY_CEILING)}), sans doute par une tâche de fond. Traite les données par morceaux.")
+
+    def memory(self) -> dict[str, int]:
+        """For the journal, in bytes: this server, its kernel now and at its highest, the commands still running."""
+        pid = self.proc.pid if self.running else 0
+        return {"server": uhx_memory.footprint(os.getpid()), "kernel": uhx_memory.footprint(pid) if pid else 0,
+                "peak": uhx_memory.peak(pid) if pid else 0, "commands": uhx_memory.group_footprint(list(self.pids))}
+
+    def publish_memory(self) -> None:
+        try:
+            LIVE_MEMORY.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            part = LIVE_MEMORY.with_suffix(".part")
+            part.write_text(json.dumps({**self.memory(), "t": round(time.time() * 1000)}))
+            os.replace(part, LIVE_MEMORY)
+        except OSError:
+            pass  # a display must never break the call
+
     def memory_notice(self) -> str:
         """Said once, until the kernel goes back under MEMORY_WARN."""
-        used = _footprint(self.proc.pid) if MEMORY_WARN and self.running else 0
+        used = uhx_memory.footprint(self.proc.pid) if MEMORY_WARN and self.running else 0
         said, self.memory_said = self.memory_said, used > MEMORY_WARN
         if not self.memory_said or said:
             return ""
-        return f"[mémoire] le noyau occupe {_mb(used)}: delete() les gros objets devenus inutiles (state() les liste)."
+        return f"[mémoire] le noyau occupe {_mb(used)}: delete() les gros objets devenus inutiles (memory() montre les plus gros)."
 
     def commands_notice(self) -> str:
         """Said once, until they go back under MEMORY_WARN. Never killed: a build may need it."""
-        used, self.commands_peak = max(self.commands_peak, _group_footprint(list(self.pids)) if MEMORY_WARN else 0), 0
+        used, self.commands_peak = max(self.commands_peak, uhx_memory.group_footprint(list(self.pids)) if MEMORY_WARN else 0), 0
         said, self.commands_said = self.commands_said, bool(MEMORY_WARN) and used > MEMORY_WARN
         if not self.commands_said or said:
             return ""
@@ -1000,6 +1035,22 @@ def _not_run(code: str, entries: list[str]) -> str:
     return f"[arrêt ligne {line}: la suite n'a pas été exécutée, dont: {', '.join(names[:12])}{more}]"
 
 
+IN_PROFILE = {"pymupdf", "pymupdf4llm", "pptx", "numpy", "duckdb"}  # what install.sh --with documents,data installs
+ABSENT = re.compile(r"No module named '([^'.]+)'")
+_absent_said: set[str] = set()
+
+
+def _absent(error: dict) -> str:
+    """Said once per module: how to use it without installing anything. With a dot in the name, its package is there."""
+    m = ABSENT.fullmatch(str(error.get("evalue"))) if error.get("ename") == "ModuleNotFoundError" else None
+    if not m or m[1] in _absent_said:
+        return ""
+    _absent_said.add(m[1])
+    profile = ", ou l'utilisateur peut l'ajouter à py_run: ./install.sh --with documents,data" if m[1] in IN_PROFILE else ""
+    return (f"[module absent: {m[1]}. S'il vient de PyPI, sans rien installer: bash('uv run --no-project --with PAQUET python script.py'), "
+            f"le nom du paquet peut différer de celui du module{profile}. S'il est au projet, prends l'environnement du projet.]")
+
+
 def _unrepr(text: str) -> str:
     """Show a str result as its text, not its repr (no quotes, real newlines)."""
     if text[:1] in ("'", '"') and len(text) > 2:
@@ -1065,6 +1116,9 @@ def _format(ex: Execution, flag: str, timeout: float, code: str) -> str:
     elif flag == "memory":
         parts.append(f"[mémoire] cellule interrompue: le noyau atteignait {_mb(ex.memory)} (limite {_mb(MEMORY_LIMIT)}). L'état est gardé, "
                      "objets créés compris: delete() ce qui ne sert plus, et traite les données par morceaux.")
+    elif flag == "ceiling":
+        parts.append(f"[mémoire] noyau arrêté après cette cellule, avec ses commandes: il occupait {_mb(ex.memory)} (plafond {_mb(MEMORY_CEILING)}). "
+                     "Les variables reviennent du dernier snapshot au prochain appel. Traite les données par morceaux.")
     elif flag == "killed" and ex.memory:
         parts.append(f"[mémoire] le noyau atteignait {_mb(ex.memory)} (limite {_mb(MEMORY_LIMIT)}) et ne répondait pas: il est redémarré "
                      "(les variables reviennent du dernier snapshot au prochain appel). Traite les données par morceaux.")
@@ -1076,6 +1130,10 @@ def _format(ex: Execution, flag: str, timeout: float, code: str) -> str:
         parts.append(tb or f"{ex.error.get('ename')}: {ex.error.get('evalue')}")
         if missing := _not_run(code, ex.error.get("traceback") or []):
             parts.append(missing)
+        if absent := _absent(ex.error):
+            parts.append(absent)
+    if ex.memory and "duckdb" in code:  # by default it may take 80 % of the machine's memory
+        parts.append("[duckdb: con.execute(\"SET memory_limit='1GB'\") le fait passer par le disque au-delà.]")
     if notice := KERNEL.refusal_notice("\n".join(parts)):
         parts.append(notice)
     if not ex.memory and (notice := KERNEL.memory_notice()):
@@ -1117,7 +1175,7 @@ async def py_run(code: str, ctx: Context, timeout: float = 130.0) -> str:
     full = _format(ex, flag, timeout, code)
     text = _bound_output(full, ex.out.dropped + ex.err.dropped or ("some" if RESULT_CUT.search(ex.result or "") else 0))
     _log_activity(ex, flag, source, text, started, _client_name(ctx), max(0, len(full) - len(text)))
-    if flag != "killed":
+    if flag not in ("killed", "ceiling"):
         KERNEL.schedule_snapshot()
     return text
 
