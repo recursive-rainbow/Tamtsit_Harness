@@ -130,9 +130,9 @@ Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash`
 - **Rien n'est perdu en silence.** Après un redémarrage, Claude voit ce qui est restauré, ce qui ne l'est pas et quels appels refaire. Un snapshot qui n'a pas pu être relu en entier est gardé à part (un seul, le dernier), avec la commande pour le relire.
 - **Erreurs explicites.** Si une cellule échoue en route, Claude voit quels noms n'ont pas été définis.
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
-- **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go.
+- **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go, redémarrage du noyau à 3,5 Go, même entre deux appels. C'est un relevé régulier, pas une limite imposée par le système : un dépassement bref reste possible.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **138 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **141 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
@@ -179,7 +179,7 @@ Variables d'environnement du serveur :
 | Variable | Défaut | Effet |
 |---|---|---|
 | `REPL_MEMORY_WARN_MB` | `1536` | Seuil d'avertissement mémoire (`0` : jamais) |
-| `REPL_MEMORY_LIMIT_MB` | `3072` | Seuil d'interruption (`0` : aucune limite) |
+| `REPL_MEMORY_LIMIT_MB` | `3072` | Seuil d'interruption de la cellule ; le noyau redémarre 1/6 au-dessus (`0` : aucune limite) |
 | `REPL_SNAPSHOT_TIMEOUT` | `30` | Durée maximale d'un snapshot, en secondes |
 | `REPL_INTERRUPT_GRACE` | `5` | Délai avant de redémarrer un noyau qui ne répond pas |
 | `REPL_STATE_LIMIT_MB` | `1024` | Espace disque de tous les états enregistrés (`0` : aucune limite) |

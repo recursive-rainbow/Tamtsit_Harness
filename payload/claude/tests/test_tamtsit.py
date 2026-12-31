@@ -426,11 +426,45 @@ class Memory(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("[timeout]", r)
             self.assertEqual(await run(s, "keep, os.getpid()"), f"(7, {pid})")
             # already above the limit: small cells still run, so the memory can be freed
+            await run(s, "del x")  # both at once would be over the ceiling
             await run(s, "x = b'1' * (580 << 20)")
             await run(s, "y = b'1' * (60 << 20)")
             self.assertEqual(await run(s, "time.sleep(1); 'runs'"), "runs")
             self.assertIn("Deleted", await run(s, "delete('x', 'y')"))
             self.assertLess(footprint_mb(pid), 100)
+
+    async def test_the_ceiling_does_not_rise_with_each_cell(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:  # ceiling: 350
+            await run(s, "import os, time; keep = 7; big = b'1' * (230 << 20)")
+            seen, shown = [], ""
+            for _ in range(10):
+                shown += await run(s, "import os, time\nif 'more' not in globals(): more = []\nmore.append(b'1' * (40 << 20)); time.sleep(.4)")
+                seen.append(footprint_mb((await run(s, "import os; print(os.getpid())")).split()[-1]))
+            self.assertLess(max(seen), 360, seen)
+            self.assertIn("[mémoire] noyau arrêté", shown)
+            self.assertTrue((await run(s, "keep")).endswith("7"))  # from the snapshot
+
+    async def test_over_the_limit_delete_still_works(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:
+            pid = await run(s, "import os; os.getpid()")
+            await run(s, "import time; big = b'1' * (300 << 20); time.sleep(.6)")
+            self.assertGreater(footprint_mb(pid), 300)
+            self.assertEqual(await run(s, "time.sleep(.6); 'runs'"), "runs")
+            self.assertIn("Deleted", await run(s, "delete('big')"))
+            self.assertEqual(await run(s, "os.getpid()"), pid)
+
+    async def test_a_background_task_cannot_fill_the_memory_between_cells(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:
+            pid = await run(s, "import asyncio, os; keep = 7; os.getpid()")
+            await asyncio.sleep(1.5)  # snapshot
+            await run(s, "bg = []\nasync def grow():\n    for _ in range(300):\n        bg.append(b'1' * (4 << 20)); await asyncio.sleep(.02)\nt = asyncio.create_task(grow())")
+            await asyncio.sleep(5)
+            with self.assertRaises(ProcessLookupError):  # stopped without waiting for a call
+                os.kill(int(pid), 0)
+            r = await run(s, "keep")
+            self.assertIn("[mémoire] noyau arrêté", r)
+            self.assertIn("perdu", r)
+            self.assertTrue(r.endswith("7"), r)
 
     async def test_memory_of_the_commands_is_reported_once(self):
         async with server(REPL_MEMORY_WARN_MB="300") as s:
