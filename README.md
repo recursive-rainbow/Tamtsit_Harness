@@ -132,7 +132,7 @@ Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash`
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
 - **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go, redémarrage du noyau à 3,5 Go, même entre deux appels. C'est un relevé régulier, pas une limite imposée par le système : un dépassement bref reste possible.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **142 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **143 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
@@ -176,9 +176,9 @@ Le script demande confirmation avant chaque modification de la configuration de 
 |---|---|---|
 | toujours installé | `mcp`, `dill` | 29 Mo |
 | `documents` (par défaut) | `pymupdf`, `pymupdf4llm`, `python-pptx` | environ 255 Mo de plus |
-| `data` | `numpy`, `polars` | environ 175 Mo de plus |
+| `data` | `numpy`, `duckdb` (SQL sur de gros CSV ou Parquet) | environ 50 Mo de plus que `documents`, qui contient déjà `numpy` |
 
-`./install.sh --with documents,data` installe les deux, `--with none` aucun. Un profil déjà installé n'est jamais retiré. Si un module manque, `py_run` indique comment l'utiliser sans l'installer, avec `uv run --with`.
+`./install.sh --with documents,data` installe les deux, `--with none` aucun. Un profil déjà installé n'est jamais retiré. Si un module manque, `py_run` indique comment l'utiliser sans l'installer, avec `uv run --with`. Un profil installé mais non utilisé ne coûte que du disque : rien n'est chargé avant l'`import`.
 
 ## Réglages
 

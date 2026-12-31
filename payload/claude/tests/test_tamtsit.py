@@ -454,6 +454,15 @@ class Memory(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Deleted", await run(s, "delete('big')"))
             self.assertEqual(await run(s, "os.getpid()"), pid)
 
+    async def test_a_query_stopped_for_its_memory_is_told_how_to_use_the_disk(self):
+        async with server(REPL_MEMORY_LIMIT_MB="300") as s:
+            grow = "import time; x = []\nwhile True: x.append(b'1' * (5 << 20)); time.sleep(.02)"
+            self.assertIn("SET memory_limit", await run(s, grow + "  # duckdb"))
+            await run(s, "x = None")
+            r = await run(s, grow)
+            self.assertIn("[mémoire]", r)
+            self.assertNotIn("SET memory_limit", r)
+
     async def test_a_background_task_cannot_fill_the_memory_between_cells(self):
         async with server(REPL_MEMORY_LIMIT_MB="300") as s:
             pid = await run(s, "import asyncio, os; keep = 7; os.getpid()")
@@ -1618,7 +1627,7 @@ class Tracebacks(unittest.IsolatedAsyncioTestCase):
             self.assertIn("uv run --no-project --with", r)
             self.assertNotIn("[module absent", await run(s, "import zz_absent"))  # said once
             self.assertNotIn("[module absent", await run(s, "import json.zz_part"))  # the package is there
-            r = await run(s, "raise ModuleNotFoundError(\"No module named 'polars'\", name='polars')")
+            r = await run(s, "raise ModuleNotFoundError(\"No module named 'duckdb'\", name='duckdb')")
             self.assertIn("install.sh --with documents,data", r)
 
     async def test_names_left_undefined_by_an_error_are_listed(self):

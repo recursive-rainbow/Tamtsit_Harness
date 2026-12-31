@@ -4,7 +4,7 @@
 #         ./install.sh --yes    (sans questions ; py_run demandera confirmation à chaque appel)
 #         ./install.sh --yes --allow-py-run   (autorise aussi py_run sans confirmation)
 #         ./install.sh --no-tests
-#         ./install.sh --with documents,data   (profils : documents = PDF et PPTX, data = NumPy et Polars ; none = aucun)
+#         ./install.sh --with documents,data   (profils : documents = PDF et PPTX, data = NumPy et DuckDB ; none = aucun)
 #         Sans --with : documents. Un profil déjà installé n'est jamais retiré.
 set -euo pipefail
 
@@ -64,7 +64,7 @@ step "3. Environnement Python (~/.claude/repl-venv)"
 REQ=(-r "$KIT/payload/requirements-core.txt"); MODULES="mcp, dill"
 for p in ${PROFILES[@]+"${PROFILES[@]}"}; do
   REQ+=(-r "$KIT/payload/requirements-$p.txt")
-  case "$p" in documents) MODULES+=", pymupdf, pymupdf4llm, pptx" ;; data) MODULES+=", numpy, polars" ;; esac
+  case "$p" in documents) MODULES+=", pymupdf, pymupdf4llm, pptx" ;; data) MODULES+=", numpy, duckdb" ;; esac
 done
 uv pip install --quiet --require-hashes --python "$CL/repl-venv/bin/python" "${REQ[@]}"
 "$CL/repl-venv/bin/python" -c "import $MODULES" || die "import des bibliothèques impossible"

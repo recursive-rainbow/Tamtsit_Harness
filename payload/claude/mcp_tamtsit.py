@@ -1033,7 +1033,7 @@ def _not_run(code: str, entries: list[str]) -> str:
     return f"[arrêt ligne {line}: la suite n'a pas été exécutée, dont: {', '.join(names[:12])}{more}]"
 
 
-IN_PROFILE = {"pymupdf", "pymupdf4llm", "pptx", "numpy", "polars"}  # what install.sh --with documents,data installs
+IN_PROFILE = {"pymupdf", "pymupdf4llm", "pptx", "numpy", "duckdb"}  # what install.sh --with documents,data installs
 ABSENT = re.compile(r"No module named '([^'.]+)'")
 _absent_said: set[str] = set()
 
@@ -1130,6 +1130,8 @@ def _format(ex: Execution, flag: str, timeout: float, code: str) -> str:
             parts.append(missing)
         if absent := _absent(ex.error):
             parts.append(absent)
+    if ex.memory and "duckdb" in code:  # by default it may take 80 % of the machine's memory
+        parts.append("[duckdb: con.execute(\"SET memory_limit='1GB'\") le fait passer par le disque au-delà.]")
     if notice := KERNEL.refusal_notice("\n".join(parts)):
         parts.append(notice)
     if not ex.memory and (notice := KERNEL.memory_notice()):
