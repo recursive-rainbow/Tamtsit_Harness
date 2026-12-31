@@ -265,6 +265,19 @@ class Resilience(unittest.IsolatedAsyncioTestCase):
             self.assertIn("[timeout]", r)
             self.assertEqual(await run(s, "keep"), "8")
 
+    async def test_a_cell_whose_kernel_dies_never_runs_twice(self):
+        """The host sends a cell again when the pipe is closed: only if the kernel cannot have read all of it."""
+        async def deaths(kill):
+            async with server() as s:
+                for i, size in enumerate((0, 70_000, 700_000)):  # under and over what a pipe holds
+                    await run(s, f"import os; os.getpid()\n{kill}")
+                    r = await run(s, f"import os\nwith open('n{i}', 'a') as f: f.write('x')\n" + "#" * size + "\nos._exit(1)")
+                    self.assertIn("noyau terminé pendant l'exécution", r)  # said, whether or not it had time to run
+                    done = Path(s.cwd) / f"n{i}"
+                    self.assertIn(done.read_text() if done.exists() else "", ("", "x"), (kill, size))
+        # alive when the cell arrives; dead just before, once the host has seen it or not
+        await asyncio.gather(deaths(""), deaths("import threading; threading.Timer(.02, os._exit, (1,)).start()"), deaths("os._exit(1)"))
+
     async def test_swallowing_except_and_sync_sleep(self):
         async with server() as s:
             r = await run(s, "import time\ntry:\n    time.sleep(60)\nexcept Exception:\n    print('swallowed')", timeout=1)
