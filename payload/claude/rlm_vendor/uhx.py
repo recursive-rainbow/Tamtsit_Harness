@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+from array import array
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -940,7 +941,7 @@ _repl._run_codes = _run_codes_checked
 _PLAIN = str.maketrans({"’": "'", "‘": "'", "‐": "-", "‑": "-"})
 
 
-def _fold(text: str) -> tuple[str, list[int] | None]:
+def _fold(text: str) -> tuple[str, array | None]:
     """Without accents nor capitals, and the position of each character in `text` (None: the same)."""
     text = text.translate(_PLAIN)
     table = {}
@@ -952,7 +953,7 @@ def _fold(text: str) -> tuple[str, list[int] | None]:
     folded = text.translate(table)
     if all(len(v) == 1 for v in table.values()):
         return folded, None
-    return folded, [i for i, c in enumerate(text) for _ in table.get(ord(c), c)]
+    return folded, array("I", (i for i, c in enumerate(text) for _ in table.get(ord(c), c)))  # 4 bytes each, a list takes 40
 
 
 def _word_pattern(word: str) -> re.Pattern:

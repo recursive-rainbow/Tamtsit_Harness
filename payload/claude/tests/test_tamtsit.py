@@ -1745,6 +1745,23 @@ class Passages(unittest.IsolatedAsyncioTestCase):
             self.assertIn("l. 8", r)
             self.assertIn("LISTE COUPÉE, 20 extraits", r)
 
+    async def test_one_ligature_costs_little_memory_and_moves_nothing(self):
+        async with server() as s:
+            r = await run(s, r"""
+import tracemalloc, uhx
+def same(t):  # the whole text folds as its characters one by one, each keeping its own position
+    one = [uhx._fold(c)[0] for c in t]
+    folded, where = uhx._fold(t)
+    return folded == "".join(one) and list(range(len(t)) if where is None else where) == [i for i, p in enumerate(one) for _ in p]
+texts = ["", "abc", "É", "ﬁ", "ﬁn", "la ﬁ", "e\u0301t\u0301", "\u0301", "½ ﬃ ß Ǆ ㎏", "l’été\nœuvre ﬀ\n", "ﷺ" * 50 + "x"]
+print([t for t in texts if not same(t)])
+big = "Le texte simple et court. " * 40_000
+big = big[:500_000] + "ﬁ" + big[500_000:]
+tracemalloc.start(); folded, where = uhx._fold(big); peak = tracemalloc.get_traced_memory()[1]; tracemalloc.stop()
+print(peak < 10 << 20, where[499_999:500_003] == type(where)(where.typecode, [499_999, 500_000, 500_000, 500_001]) if hasattr(where, "typecode") else peak >> 20)
+""")
+            self.assertEqual(r, "[]\nTrue True")
+
     async def test_result_can_be_looped_over(self):  # seen in real sessions: `for x in passages(...): print(x)`
         async with server() as s:
             await run(s, LAW)
