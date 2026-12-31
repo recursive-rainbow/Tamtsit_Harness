@@ -51,25 +51,40 @@ ACTIONS = STATE_DIR / f"actions-{os.getpid()}.jsonl"  # written by the kernel (u
 ACTIVITY_LOG = Path(os.environ.get("UHX_LOG") or HOME / ".claude" / "state" / "py_run-activity.jsonl")
 LIVE_MEMORY = ACTIVITY_LOG.with_name(f"py_run-memory-{SESSION}.json")  # only while a cell runs
 
+WRONG_SETTINGS: list[str] = []  # said at the first call: a typo must not keep the server from starting
+
+
+def _setting(name: str, default: float, kind=int) -> float:
+    """A number of the environment, 0 or more; the default if it is not one."""
+    text = os.environ.get(name) or str(default)
+    try:
+        if 0 <= (value := kind(text)) < 1e9:
+            return value
+    except ValueError:
+        pass
+    WRONG_SETTINGS.append(f"{name}={text!r} ({default})")
+    return default
+
+
 # context-mode's PostToolUse hook replaces any MCP result over CTX_REPLACE_TRIGGER_BYTES (default 4096, measured
 # JSON-escaped) with a ctx_search pointer: stay under it so the model always gets the text itself.
-OUTPUT_BUDGET = max(100, int(os.environ.get("CTX_REPLACE_TRIGGER_BYTES") or 4096) - 300)  # 100: room for the shortest notice
+OUTPUT_BUDGET = max(100, _setting("CTX_REPLACE_TRIGGER_BYTES", 4096) - 300)  # 100: room for the shortest notice
 LINE_SNAP = 200  # a truncated output is cut at a line end found within this many chars
 PREVIEW_BUDGET = min(5000, OUTPUT_BUDGET)  # an output that does not fit is cut to this: 93 times out of 97 the rest was never read
 CAPTURE_HEAD = 1_000_000  # chars of a cell's output kept in memory (head + tail)
 CAPTURE_TAIL = 1_000_000
 BOOT_TIMEOUT = 30.0
-INTERRUPT_GRACE = float(os.environ.get("REPL_INTERRUPT_GRACE", "5"))
+INTERRUPT_GRACE = _setting("REPL_INTERRUPT_GRACE", 5, float)
 SNAPSHOT_MIN_INTERVAL = 5.0
 SNAPSHOT_COST_FACTOR = 10  # wait at least 10x the last snapshot's duration: at most ~10 % of the time goes to snapshots
-SNAPSHOT_TIMEOUT = float(os.environ.get("REPL_SNAPSHOT_TIMEOUT", "30"))
+SNAPSHOT_TIMEOUT = _setting("REPL_SNAPSHOT_TIMEOUT", 30, float)
 SESSION_DIR_MAX_AGE = 7 * 86400
-STATE_LIMIT = int(os.environ.get("REPL_STATE_LIMIT_MB", "1024")) << 20  # all sessions together; 0: no limit
+STATE_LIMIT = _setting("REPL_STATE_LIMIT_MB", 1024) << 20  # all sessions together; 0: no limit
 RESTORE_MAX_AGE = SESSION_DIR_MAX_AGE
 MAX_TIMEOUT = 1800.0
 ORPHAN_GRACE = 5.0
-MEMORY_WARN = int(os.environ.get("REPL_MEMORY_WARN_MB", "1536")) << 20  # 0: never
-MEMORY_LIMIT = int(os.environ.get("REPL_MEMORY_LIMIT_MB", "3072")) << 20  # 0: no limit
+MEMORY_WARN = _setting("REPL_MEMORY_WARN_MB", 1536) << 20  # 0: never
+MEMORY_LIMIT = _setting("REPL_MEMORY_LIMIT_MB", 3072) << 20  # 0: no limit
 MEMORY_CEILING = MEMORY_LIMIT + MEMORY_LIMIT // 6  # the kernel is restarted over it, in a cell or between two; it never moves
 MEMORY_POLL = 0.25
 MEMORY_POLL_NEAR = 0.05  # over half the limit: 1 GB/s is common
@@ -531,6 +546,9 @@ class Kernel:
     async def start(self, crashed: bool = False, unrestorable: str = "") -> None:
         JOURNAL_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.notes.extend(await claim_session())
+        if WRONG_SETTINGS:
+            self.notes.append(f"[réglages ignorés, un nombre positif est attendu (valeur utilisée): {', '.join(WRONG_SETTINGS)}]")
+            WRONG_SETTINGS.clear()
         SESSION_DIR.mkdir(exist_ok=True, mode=0o700)
         for d in (STATE_DIR.parent, STATE_DIR, SESSION_DIR):  # snapshots and outputs may hold secrets
             os.chmod(d, 0o700)

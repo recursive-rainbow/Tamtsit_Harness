@@ -1390,6 +1390,15 @@ class SafeStart(unittest.IsolatedAsyncioTestCase):
         finally:
             cleanup_state(cwd)
 
+    async def test_a_wrong_setting_is_said_and_ignored(self):
+        async with server(REPL_MEMORY_LIMIT_MB="3 Go", REPL_SNAPSHOT_TIMEOUT="nan", REPL_MEMORY_WARN_MB="-5", REPL_STATE_LIMIT_MB="") as s:
+            r = await run(s, "1+1")
+            self.assertTrue(r.endswith("2"), r)
+            for part in ("REPL_MEMORY_LIMIT_MB='3 Go' (3072)", "REPL_SNAPSHOT_TIMEOUT='nan' (30)", "REPL_MEMORY_WARN_MB='-5' (1536)"):
+                self.assertIn(part, r)
+            self.assertNotIn("REPL_STATE_LIMIT_MB", r)  # empty: not set
+            self.assertEqual(await run(s, "1+1"), "2")  # said once
+
     async def test_smallest_output_budgets_are_respected(self):
         for trigger in (0, 400, 430, 500, 700):
             async with server(CTX_REPLACE_TRIGGER_BYTES=str(trigger)) as s:
@@ -1918,6 +1927,13 @@ tracemalloc.start(); folded, where = uhx._fold(big); peak = tracemalloc.get_trac
 print(peak < 10 << 20, where[499_999:500_003] == type(where)(where.typecode, [499_999, 500_000, 500_000, 500_001]) if hasattr(where, "typecode") else peak >> 20)
 """)
             self.assertEqual(r, "[]\nTrue True")
+
+    async def test_word_hyphenated_across_two_pages(self):
+        async with server() as s:
+            r = await run(s, "import pymupdf\nd = pymupdf.open()\nfor t in ('il dépose une contes-', 'tation dans le délai', 'une autre page'): d.new_page().insert_text((50, 60), t)\n"
+                             "passages(d, 'contestation')")
+            self.assertIn("contestation 1", r)
+            self.assertIn("--- p. 1-2", r)
 
     async def test_result_can_be_looped_over(self):  # seen in real sessions: `for x in passages(...): print(x)`
         async with server() as s:
