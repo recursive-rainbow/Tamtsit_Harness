@@ -1518,6 +1518,40 @@ class OutputAndPersistence(unittest.IsolatedAsyncioTestCase):
             self.assertIn("'restored'", await run(s, "load()"))
             self.assertEqual(await run(s, "h()"), "ok")
 
+    async def test_reset_leaves_a_fresh_namespace(self):
+        async with server() as s:
+            fresh = await run(s, "print(sorted(n for n in globals() if n != '_'))")
+            await run(s, "import math, weakref\nfrom json import dumps\nfor i in range(250): globals()[f'v{i}'] = i\n"
+                         "globals()['n' * 110] = 1\n_hidden = [1]\nos = view = asyncio = None\ndef f(): pass\nclass Big: pass\nbig = Big()\n"
+                         "import sys; sys.probe = weakref.ref(big)")
+            await run(s, "big")  # now in `_` too
+            self.assertRegex(await run(s, "reset()"), r"^Reset 26\d variables\.$")
+            self.assertEqual(await run(s, "print(sorted(n for n in globals() if n != '_'))"), fresh)
+            self.assertEqual(await run(s, "import os, sys\nsys.probe() is None, os.getcwd() != '', callable(view), asyncio.sleep is not None, "
+                                          "(await bash('echo ok')).output"), "(True, True, True, True, 'ok\\n')")
+
+    async def test_reset_names_what_still_runs(self):
+        async with server() as s:
+            await run(s, "import asyncio, sys, threading\nsys.ticks = []\nasync def tick():\n    while True:\n"
+                         "        sys.ticks.append(1); await asyncio.sleep(.05)\ndef nap(): sys.stop.wait()\nsys.stop = threading.Event()\n"
+                         "t = asyncio.create_task(tick())\nth = threading.Thread(target=nap, daemon=True); th.start()\n"
+                         "h = bash('sleep 30', timeout=None); sys.h = h")
+            r = await run(s, "reset()")
+            for name in ("tick()", "nap()", "'sleep 30'"):
+                self.assertIn(name, r)
+            self.assertEqual(await run(s, "import sys, asyncio\nn = len(sys.ticks); await asyncio.sleep(.3); len(sys.ticks) > n, sys.h.running"),
+                             "(True, True)")  # said, not stopped
+            await run(s, "sys.stop.set(); sys.h.kill()")
+
+    async def test_delete_frees_an_object_that_was_shown(self):
+        async with server() as s:
+            await run(s, "import weakref\nclass Big: pass\nbig = Big(); alias = Big(); same = alias; r1 = weakref.ref(big); r2 = weakref.ref(alias)")
+            await run(s, "big")
+            self.assertEqual(await run(s, "x = delete('big'); r1() is None"), "True")
+            await run(s, "alias")
+            self.assertEqual(await run(s, "x = delete('alias'); r2() is same"), "True")  # still held by the user
+            await run(s, "41 + 1")
+            self.assertEqual(await run(s, "x = delete('same'); _"), "42")  # another result is not touched
 
 
 class Waiting(unittest.IsolatedAsyncioTestCase):

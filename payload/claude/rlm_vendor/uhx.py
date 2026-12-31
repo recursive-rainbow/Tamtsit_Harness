@@ -531,22 +531,39 @@ def _restore_helpers() -> None:
 
 def delete(*names: str) -> str:
     """Delete variables by name and free memory."""
-    gone = [n for n in names if n in _repl._user_ns]
+    ns = _repl._user_ns
+    gone = [n for n in names if n in ns]
     for n in gone:
-        del _repl._user_ns[n]
+        value = ns.pop(n)
+        if ns.get("_") is value:  # the last result shown: it would keep the object alive
+            del ns["_"]
+        del value
     _restore_helpers()
     gc.collect()
     return f"Deleted: {', '.join(gone) or 'nothing'}"
 
 
+def _still_running() -> list[str]:
+    """What the user's cells started and that goes on: tasks, threads, commands."""
+    in_cell = lambda code: getattr(code, "co_filename", "").startswith("<cell-")
+    tasks = [t.get_coro() for t in asyncio.all_tasks() if not t.done()]
+    targets = [getattr(t, "_target", None) for t in threading.enumerate()]
+    return ([f"task {c.__qualname__}()" for c in tasks if in_cell(getattr(c, "cr_code", None))]
+            + [f"thread {f.__qualname__}()" for f in targets if in_cell(getattr(f, "__code__", None))]
+            + [f"command {uhx_secrets.masked(h.command[:80])!r} (pid {h.pid})" for h in list(_bash_module._live_handles) if h.running])
+
+
 def reset() -> str:
-    """Delete every user variable."""
-    names = [r["name"] for r in _variables.describe(_repl._user_ns, _repl._ALWAYS_SKIP)]
-    for n in names:
-        _repl._user_ns.pop(n, None)
-    _restore_helpers()
+    """Delete every user variable, function and import: the namespace is as at start. What still runs is named, not stopped."""
+    ns = _repl._user_ns
+    names = [n for n in ns if n != "_" and n not in _HELPERS and n not in _FRESH]
+    for n in [*names, "_"]:
+        ns.pop(n, None)
+    ns.update(_FRESH)  # names of the start that a cell had reused
+    ns.update(_HELPERS)
     gc.collect()
-    return f"Reset {len(names)} variables."
+    left = _still_running()
+    return f"Reset {len(names)} variables." + (f" Still running, with the objects they use: {', '.join(left)}." if left else "")
 
 
 def last_output(n: int | None = None) -> str:
@@ -1291,5 +1308,6 @@ if _ACT:
 
 # ---- names: the helpers of the namespace, and what the reserved names mean at start ----
 _NOTHING = object()
+_FRESH = {n: v for n, v in _repl._user_ns.items() if n != "_"}  # what the kernel and the bootstrap put there before this module
 _HELPERS = {"bash": _bash, **{n: globals()[n] for n in __all__ if n != "CmdResult"}}
 _RESERVED = {**{n: _repl._user_ns.get(n, _NOTHING) for n in _repl._ALWAYS_SKIP}, "bash": _bash, "asyncio": asyncio, "rlm": sys.modules["rlm"]}

@@ -116,7 +116,7 @@ flowchart TB
 | `view(chemin, début, n)` | Affiche des lignes numérotées |
 | `edit(chemin, ancien, nouveau)` | Remplacement exact, refusé si le texte n'est pas trouvé le nombre de fois prévu |
 | `last_output(n)` | Texte complet d'une sortie abrégée (les 10 dernières) |
-| `state()`, `delete()`, `reset()` | Liste, supprime ou vide les variables |
+| `state()`, `delete()`, `reset()` | Liste, supprime ou vide les variables (`reset()` retire aussi les fonctions et les imports) |
 | `memory()` | Mémoire du serveur, du noyau et des commandes, pic du noyau et plus grosses variables (tailles estimées) ; ne mesure qu'à l'appel |
 | `save()`, `load()` | Snapshot manuel |
 | `await cg(question)` | Recherche dans le code, si CodeGraph est installé |
@@ -132,7 +132,7 @@ Le `await` fonctionne directement dans une cellule. Une première ligne `%%bash`
 - **Interruptions propres.** Un délai dépassé garde les variables et montre la sortie partielle des commandes en cours.
 - **Mémoire surveillée.** Avertissement à 1,5 Go, interruption de la cellule à 3 Go.
 - **Pas de processus oubliés.** Les commandes et noyaux orphelins sont arrêtés, les états inutilisés depuis 7 jours supprimés.
-- **134 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
+- **137 tests de bout en bout**, exécutés à travers le vrai protocole MCP.
 
 ## Performances
 
