@@ -285,6 +285,10 @@ def _restore_state(ns, path, *args, **kwargs):
     result = _dill_restore_state(ns, path, *args, **kwargs)
     if result.get("restored"):
         path = Path(path)
+        busy = Path(f"{path}.busy")
+        if busy.exists() and path.stat().st_mtime_ns >= busy.stat().st_mtime_ns:  # a new snapshot, with files of the previous one
+            result["cut"] = True
+            return result
         manifest = path.with_name("state.manifest.json") if path.name == "state.snap" else Path(f"{path}.manifest.json")
         result.update(_restore_groups(path.with_name(path.name + ".shared"), manifest, ns, result["restored"]))
     return result
@@ -306,6 +310,11 @@ def _snapshot_state(ns, *args, **kwargs):
     # A function is saved with the globals it uses: without the secret ones, which it finds again in the namespace.
     dill.detect.globalvars = lambda *a, **k: {n: v for n, v in globalvars(*a, **k).items() if n not in hidden}
     _parts = []
+    busy = Path(args[1] + ".busy")  # there until the last file is written: a kernel killed in between leaves files of two states
+    try:
+        _write_private(busy, b"")
+    except OSError:
+        pass  # the snapshot will say why
     try:
         with warnings.catch_warnings():  # what is not saved is named at the next restart
             warnings.simplefilter("ignore")
@@ -324,6 +333,8 @@ def _snapshot_state(ns, *args, **kwargs):
         _class_blobs.clear()
     if "error" not in result and os.path.basename(args[1]) == "state.snap":
         _save_extra(Path(args[1]).with_name("state.extra.json"), ns)
+    if "error" not in result:
+        busy.unlink(missing_ok=True)
     return result
 
 

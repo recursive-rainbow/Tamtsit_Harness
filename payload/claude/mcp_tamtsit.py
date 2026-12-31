@@ -367,7 +367,7 @@ _claim: int | None = None  # descriptor of the session's lock file: the system f
 
 
 def _state_files(folder: Path) -> list[Path]:
-    return [folder / n for n in ("state.snap", "state.manifest.json", "state.snap.shared", "state.extra.json")]
+    return [folder / n for n in ("state.snap", "state.manifest.json", "state.snap.shared", "state.extra.json", "state.snap.busy")]
 
 
 async def claim_session() -> list[str]:
@@ -388,7 +388,7 @@ async def claim_session() -> list[str]:
         SESSION_DIR = main.with_name(f"{main.name}-{os.getpid()}-{uuid.uuid4().hex[:6]}")
         SESSION_DIR.mkdir(mode=0o700)
         SERVER_MARK = SESSION_DIR / SERVER_MARK.name
-        SNAPSHOT, MANIFEST, _, SNAPSHOT_EXTRA = _state_files(SESSION_DIR)
+        SNAPSHOT, MANIFEST, _, SNAPSHOT_EXTRA, _ = _state_files(SESSION_DIR)
         OUTPUTS_DIR = SESSION_DIR / OUTPUTS_DIR.name
         for f in _state_files(main):
             with contextlib.suppress(OSError):
@@ -621,6 +621,8 @@ class Kernel:
             why = sk["reason"].split(":")[0]
             lost[sk["name"]] = "trop volumineuse" if "size cap" in sk["reason"] else "contient un secret" if why == "HoldsSecret" else why
         extra = ""
+        if ex.extra.get("cut"):
+            extra = "\n[sauvegarde interrompue par l'arrêt: les valeurs sont les dernières, mais les liens entre variables et le dossier courant sont à vérifier]"
         for key, said in (("copies", "objets partagés revenus en copies, liens à refaire"), ("unsearched", "liens non vérifiés (plus de 200000 objets)")):
             if linked := ex.extra.get(key):
                 extra += f"\n[{said}: {', '.join(linked[:12])}{'…' if len(linked) > 12 else ''}]"

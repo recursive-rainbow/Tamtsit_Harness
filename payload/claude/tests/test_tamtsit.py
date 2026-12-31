@@ -1183,6 +1183,27 @@ class StateFolder(unittest.IsolatedAsyncioTestCase):
         finally:
             cleanup_state(cwd)
 
+    async def test_a_save_cut_short_never_mixes_two_states(self):
+        async def cut(n, after):
+            async with server() as s:
+                await run(s, "import os; os.mkdir('un'); os.mkdir('deux'); os.chdir('un'); v = 1; a = [1]; b = {'k': a}")
+                await asyncio.sleep(1.5)
+                await run(s, "import os\nos.chdir('../deux'); v = 2; a = [2]; b = {'k': a}\n_real, _seen = os.replace, []\n"
+                             "def _cut(x, y, *k):\n    if not str(y).endswith('.busy'): _seen.append(y)\n"
+                             f"    if len(_seen) == {n} and not {after}: os.kill(os.getpid(), 9)\n    _real(x, y, *k)\n"
+                             f"    if len(_seen) == {n} and {after}: os.kill(os.getpid(), 9)\nos.replace = _cut")
+                await asyncio.sleep(6)
+                r = await run(s, "import os; print((v, a, b['k'])); print(b['k'] is a and os.path.basename(os.getcwd()) == {1: 'un', 2: 'deux'}[v])")
+                values, linked = r.splitlines()[-2:]
+                self.assertIn("noyau redémarré", r, (n, after))
+                self.assertIn(values, ("(1, [1], [1])", "(2, [2], [2])"), (n, after))
+                self.assertTrue(linked == "True" or "[sauvegarde interrompue" in r, (n, after, r))
+                self.assertEqual("[sauvegarde interrompue" in r, values.startswith("(2"), (n, after))
+                await asyncio.sleep(5.5)  # a complete one follows
+                await run(s, "import os; os._exit(1)")
+                self.assertNotIn("sauvegarde interrompue", await run(s, "1"))
+        await asyncio.gather(*[cut(n, after) for n in (1, 2, 3) for after in (0, 1)], cut(5, 0))
+
 
 class Vendored(unittest.TestCase):
     """uhx.py replaces private parts of rlm: a change there must be seen here, not in a session."""
