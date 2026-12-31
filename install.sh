@@ -48,6 +48,16 @@ fi
 PY314="$(brew --prefix python@3.14)/bin/python3.14"
 [ -x "$PY314" ] || die "python3.14 introuvable ($PY314)"
 ok "$("$PY314" --version), uv $(uv --version | awk '{print $2}')"
+tools=()  # facultatifs : py_run marche sans eux ; jamais installés par --yes seul
+command -v rg >/dev/null || tools+=(ripgrep)
+command -v ruff >/dev/null || tools+=(ruff)
+if [ ${#tools[@]} -gt 0 ]; then
+  if [ -z "$YES" ] && ask "Facultatif : installer ${tools[*]} avec Homebrew (recherche rapide, vérification du code Python) ?"; then
+    brew install "${tools[@]}" || echo "  échec, sans conséquence pour py_run"
+  else
+    echo "  facultatif, pour plus tard : brew install ${tools[*]}"
+  fi
+fi
 
 step "2. Fichiers du serveur dans ~/.claude"
 mkdir -p "$CL/hooks" "$CL/tests"

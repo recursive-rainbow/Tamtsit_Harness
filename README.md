@@ -154,7 +154,7 @@ Le coût en tokens dépend du modèle et de l'usage : voir [Quand Tamtsit est-il
 
 - macOS et [Homebrew](https://brew.sh)
 - Claude Code et/ou Claude Desktop
-- Facultatif : CodeGraph pour `cg()`, [`deckcraft-cli`](https://github.com/storytold/deckcraft/releases) pour prévisualiser des présentations
+- Facultatif : `ripgrep` (`rg`, recherche plus rapide que `grep`) et `ruff` (vérification du code Python), proposés par l'installeur ; CodeGraph pour `cg()`, [`deckcraft-cli`](https://github.com/storytold/deckcraft/releases) pour prévisualiser des présentations
 
 `install.sh` installe lui-même Python 3.14 et `uv` s'ils manquent.
 

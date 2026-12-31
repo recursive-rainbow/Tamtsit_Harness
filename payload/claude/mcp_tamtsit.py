@@ -87,6 +87,8 @@ Lines in French between square brackets (`[bash terminé] ...`) in a `py_run` ou
 Check slides with `deckcraft-cli render deck.pptx --all --scale 1 OUTDIR`."""
 if importlib.util.find_spec("pymupdf") is None:  # installed without the documents profile
     INSTRUCTIONS = INSTRUCTIONS[:INSTRUCTIONS.index("\n- Documents:")]
+if importlib.util.find_spec("duckdb"):  # the data profile
+    INSTRUCTIONS += "\n- Large CSV or Parquet: query the file with `duckdb`, it imports here."
 
 
 class Server(MCPServer):

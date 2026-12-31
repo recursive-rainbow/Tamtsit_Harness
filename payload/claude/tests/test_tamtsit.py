@@ -85,6 +85,8 @@ class Basics(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(s.init.instructions)
             self.assertIn("bash(", s.init.instructions)
             self.assertLess(len(s.init.instructions), 1300)  # always in context: what the tool description says is not repeated
+            for module in ("pymupdf", "duckdb"):  # named only if its profile is installed
+                self.assertEqual(f"`{module}`" in s.init.instructions, importlib.util.find_spec(module) is not None)
             self.assertEqual({t.name for t in (await s.list_tools()).tools}, {"py_run"})
 
     async def test_expr_state_traceback_syntax(self):
