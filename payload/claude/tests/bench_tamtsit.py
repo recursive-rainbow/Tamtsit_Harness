@@ -3,6 +3,7 @@
   ~/.claude/repl-venv/bin/python bench_tamtsit.py exact  [--n 25]      exactitude : chaque réponse comparée à un oracle indépendant
   ~/.claude/repl-venv/bin/python bench_tamtsit.py soak   [--ops 1500 --sessions 3]  endurance : pannes, annulations, état comparé à un modèle
   ~/.claude/repl-venv/bin/python bench_tamtsit.py limits              cas limites chiffrés
+  ~/.claude/repl-venv/bin/python bench_tamtsit.py mesures [--racine DOSSIER]  temps, mémoire, processeur, disque (~40 s) ; DOSSIER : une copie, p. ex. payload/claude
   ~/.claude/repl-venv/bin/python bench_tamtsit.py eco                 coût en tokens des mêmes tâches, trois méthodes (fixtures de bench_ab.py)
 Options : --seed 1  --out resultat.json
 """
@@ -228,11 +229,52 @@ async def eco(a):
     return {"taches": out, "fixe_tokens": round(FIXE)}
 
 
+# ---- mesures ----
+def usage(pid):
+    """Mo occupés, pic en Mo, ms de processeur (utilisateur + système) depuis le départ."""
+    import ctypes
+    b, tb = (ctypes.c_uint64 * 64)(), (ctypes.c_uint32 * 2)(); lib = ctypes.CDLL(None)
+    lib.proc_pid_rusage(int(pid), 4, ctypes.byref(b)); lib.mach_timebase_info(ctypes.byref(tb))
+    return b[9] / 2**20, b[30] / 2**20, (b[2] + b[3]) * tb[0] / tb[1] / 1e6
+
+
+def dist(xs):
+    xs = sorted(xs); return {"n": len(xs), "p50": round(xs[len(xs) // 2], 2), "p95": round(xs[int(len(xs) * .95)], 2), "max": round(xs[-1], 2)}
+
+
+async def mesures(a):
+    sh = lambda c: subprocess.run(c, shell=True, capture_output=True, text=True).stdout.strip()
+    out = {"machine": {"mac": sh("sysctl -n machdep.cpu.brand_string"), "ram_go": round(int(sh("sysctl -n hw.memsize")) / 2**30), "macos": sh("sw_vers -productVersion"), "python": sys.version.split()[0],
+                       "commit": sh(f"git -C '{Path(SRV).parent}' rev-parse --short HEAD 2>/dev/null"), "charge": round(os.getloadavg()[0], 1)},
+           "disque_mo": {"venv": int(sh(f"du -sm '{Path(PY).parent.parent}' | cut -f1") or 0), "code": round(sum(p.stat().st_size for p in [Path(SRV), *(Path(SRV).parent / "rlm_vendor").rglob("*.py")]) / 2**20, 2)},
+           "paquets": dict(l.split("==") for l in sh(f"uv pip freeze -p '{PY}' 2>/dev/null").splitlines() if l.split("==")[0] in ("mcp", "dill", "pymupdf", "numpy", "duckdb"))}
+    boots = []
+    for i in range(5):
+        t = time.perf_counter()
+        async with server(f"boot{i}") as s: await run(s, "1"); boots.append(time.perf_counter() - t)
+    out["demarrage_s"] = dist(boots)
+    async with server("base") as s:
+        k, h = eval(await run(s, "import os; (os.getpid(), os.getppid())")); xs = []
+        for _ in range(200):
+            t = time.perf_counter(); await run(s, "1+1"); xs.append(1000 * (time.perf_counter() - t))
+        out["appel_simple_ms"] = dist(xs); await asyncio.sleep(6)  # le snapshot est passé
+        a0 = usage(k), usage(h); await asyncio.sleep(10); a1 = usage(k), usage(h)
+        out["repos"] = {"noyau_mo": round(a1[0][0], 1), "serveur_mo": round(a1[1][0], 1), "processeur_ms_en_10s": round(sum(y[2] - x[2] for x, y in zip(a0, a1)), 1)}
+    async with server("snap", CLAUDE_CODE_SESSION_ID="mesures") as s:
+        k = await run(s, "import os; os.getpid()"); await run(s, "x = {i: os.urandom(8 << 20) for i in range(1)}\nfor i in range(10): globals()[f'b{i}'] = os.urandom(8 << 20)")
+        plein = usage(k)[0]; await asyncio.sleep(8); out["snapshot_88_mo"] = {"noyau_mo": round(plein), "pic_mo": round(usage(k)[1])}
+        t = time.perf_counter(); await run(s, "os._exit(1)"); r = await run(s, "import os; len(b9), os.getpid()")
+        out["reprise_88_mo"] = {"s": round(time.perf_counter() - t, 2), "complete": "(8388608," in r, "pic_mo": round(usage(re.search(r"(\d+)\)\s*$", r)[1])[1])}
+    return out
+
+
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("mode", choices=["exact", "soak", "limits", "eco"]); p.add_argument("--n", type=int, default=25)
+    global SRV
+    p = argparse.ArgumentParser(); p.add_argument("mode", choices=["exact", "soak", "limits", "mesures", "eco"]); p.add_argument("--n", type=int, default=25)
     p.add_argument("--ops", type=int, default=1500); p.add_argument("--sessions", type=int, default=3); p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--mem", action="store_true"); p.add_argument("--out"); a = p.parse_args()
-    try: r = {"mode": a.mode, "seed": a.seed, "date": time.strftime("%F %T"), "version": hashlib.sha1(Path(SRV).read_bytes() + (HOME / ".claude/rlm_vendor/uhx.py").read_bytes()).hexdigest()[:10], **asyncio.run({"exact": exact, "soak": soak, "limits": limits, "eco": eco}[a.mode](a))}
+    p.add_argument("--mem", action="store_true"); p.add_argument("--out"); p.add_argument("--racine", default=str(HOME / ".claude")); a = p.parse_args()
+    SRV = str(Path(a.racine).expanduser().resolve() / "mcp_tamtsit.py")
+    try: r = {"mode": a.mode, "seed": a.seed, "date": time.strftime("%F %T"), "version": hashlib.sha1(Path(SRV).read_bytes() + (Path(SRV).parent / "rlm_vendor/uhx.py").read_bytes()).hexdigest()[:10], **asyncio.run({"exact": exact, "soak": soak, "limits": limits, "mesures": mesures, "eco": eco}[a.mode](a))}
     finally: shutil.rmtree(ROOT, ignore_errors=True)
     s = json.dumps(r, ensure_ascii=False, indent=1); print(s)
     if a.out: Path(a.out).write_text(s)
